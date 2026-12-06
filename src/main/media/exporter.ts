@@ -133,14 +133,37 @@ export interface ExportEventSink {
 // ─── Exporter ────────────────────────────────────────────────────────────────
 
 /**
+ * Thrown when an export is cancelled by its owning session. Distinct from a
+ * render failure so the IPC wrapper can answer `{ success:false, cancelled:true }`
+ * and the Agent/MCP path can name the cancellation instead of an error code.
+ */
+export class ExportCancelledError extends Error {
+  constructor(message = 'Export cancelled') {
+    super(message);
+    this.name = 'ExportCancelledError';
+  }
+}
+
+/**
  * One in-flight FFmpeg run. Jobs are tracked per owner — a session id for
  * window exports, `'default'` for agent/MCP runs — so each job carries its
- * own process and cancel flag and `cancel(owner)` can never flip or kill
- * another session's export (#137 Slice 3).
+ * own process, cancel flag, and temp resources, and `cancel(owner)` can never
+ * flip or kill another session's export (#137 Slice 3).
+ *
+ * The temp paths live ON the job rather than in the call's local scope: a
+ * job's cleanup can then only ever touch resources it itself created, so when
+ * a second export replaces this owner's map entry, the settling old job cannot
+ * delete the new job's filter-script or baked-title directories.
  */
 interface ExportJob {
   process: ChildProcess | null;
   cancelled: boolean;
+  /** Filter-graph temp script (the directory holding it is removed on settle). */
+  filterScriptTempFile: string | undefined;
+  /** Renderer-baked title directory removed on settle. */
+  bakedTempDir: string | undefined;
+  /** Runs the temp-resource sweep exactly once, however the run settles. */
+  settled: boolean;
 }
 
 export class Exporter {
@@ -176,90 +199,108 @@ export class Exporter {
       sink.send('export:error', 'No clips on timeline');
       return;
     }
-    if (options.format === 'audio' && !clips.some((c) => c.type === 'audio')) {
-      const message = 'No audio to export — add an audio clip or pick a video format.';
-      sink.send('export:error', message);
-      throw new Error(message);
-    }
 
-    // Loud pre-flight: a missing source file would otherwise render as a
-    // black hole or fail mid-encode. Refuse with the filenames named so the
-    // user can relink from the media panel (upstream R0 offline state).
-    // Resolved like the extent above so media used only inside a nest blocks
-    // too, while the compound's own synthetic asset id never does.
-    const blockers = offlineExportBlockers(view, (p) => fsSync.existsSync(p));
-    if (blockers.length > 0) {
-      const message = `Media offline: ${formatOfflineNames(blockers)}. Relink or remove ${blockers.length === 1 ? 'it' : 'them'} before exporting.`;
-      sink.send('export:error', message);
-      // The IPC wrapper turns this into { success:false } for the caller.
-      throw new Error(message);
-    }
-
-    // LUT preflight (#157 LUTs): a clip whose .cube file went missing or
-    // unreadable after it was chosen degrades to ungraded for that stage
-    // rather than failing the whole export — the stripped clip ids ride an
-    // `export:warning` event so the skip is visible, never silent.
-    const lutWarnings: string[] = [];
-    const exportProject: Project = stripMissingLuts(project, lutWarnings);
-    if (lutWarnings.length > 0) {
-      sink.send('export:warning', lutWarnings.join(' '));
-    }
-
-    // Build the FFmpeg command
-    let args: string[];
-    // Layers the graph could not render faithfully (a shape with no baked
-    // box, an advanced title degraded to drawtext). They ride the same
-    // `export:warning` channel as the LUT preflight, so every caller —
-    // the delivery panel's event listener and the agent's receipt alike —
-    // sees the shortfall instead of a plausible-looking wrong render.
-    const layerWarnings: string[] = [];
-    try {
-      args = this.buildFfmpegArgs(exportProject, options, width, height, fps, totalFrames, layerWarnings);
-    } catch (err) {
-      // Argument-building refusals (e.g. audio-only with no eligible audio)
-      // are user-facing; surface them through the same channel as progress.
-      const message = err instanceof Error ? err.message : String(err);
-      sink.send('export:error', message);
-      throw err;
-    }
-    for (const warning of layerWarnings) {
-      sink.send('export:warning', warning);
-    }
-    sink.send('export:progress', {
-      percent: 0,
-      frame: 0,
-      totalFrames,
-      fps: 0,
-      eta: 'Calculating...',
-    } satisfies ExportProgress);
-
-    // Run FFmpeg; the baked-title temp directory dies with the run whether it
-    // resolves, rejects, or is cancelled. The job is registered for this owner
-    // so a cancel from the owning session reaches exactly this process.
-    const job: ExportJob = { process: null, cancelled: false };
+    // Register the job — including the temp resources this run is responsible
+    // for — before any check that can reject. Every exit below then runs
+    // through the single settle sweep in the outer finally, so a preflight
+    // refusal (no audio, offline media, rejected graph) can no longer leak the
+    // renderer's baked-title directory either.
+    const job: ExportJob = {
+      process: null,
+      cancelled: false,
+      filterScriptTempFile: undefined,
+      bakedTempDir: options.bakedTempDir,
+      settled: false,
+    };
     this.jobs.set(owner, job);
-    let filterScriptTempFile: string | undefined;
+    const cleanupJobTemps = async (): Promise<void> => {
+      if (job.settled) return;
+      job.settled = true;
+      // Only paths this exact job registered are removed: an export that
+      // replaced this owner's map entry owns different directories and this
+      // settling job can never reach them.
+      if (job.filterScriptTempFile) {
+        await fs
+          .rm(path.dirname(job.filterScriptTempFile), { recursive: true, force: true })
+          .catch(() => {});
+      }
+      if (job.bakedTempDir) {
+        await fs.rm(job.bakedTempDir, { recursive: true, force: true }).catch(() => {});
+      }
+    };
     try {
+      if (options.format === 'audio' && !clips.some((c) => c.type === 'audio')) {
+        const message = 'No audio to export — add an audio clip or pick a video format.';
+        sink.send('export:error', message);
+        throw new Error(message);
+      }
+
+      // Loud pre-flight: a missing source file would otherwise render as a
+      // black hole or fail mid-encode. Refuse with the filenames named so the
+      // user can relink from the media panel (upstream R0 offline state).
+      // Resolved like the extent above so media used only inside a nest blocks
+      // too, while the compound's own synthetic asset id never does.
+      const blockers = offlineExportBlockers(view, (p) => fsSync.existsSync(p));
+      if (blockers.length > 0) {
+        const message = `Media offline: ${formatOfflineNames(blockers)}. Relink or remove ${blockers.length === 1 ? 'it' : 'them'} before exporting.`;
+        sink.send('export:error', message);
+        // The IPC wrapper turns this into { success:false } for the caller.
+        throw new Error(message);
+      }
+
+      // LUT preflight (#157 LUTs): a clip whose .cube file went missing or
+      // unreadable after it was chosen degrades to ungraded for that stage
+      // rather than failing the whole export — the stripped clip ids ride an
+      // `export:warning` event so the skip is visible, never silent.
+      const lutWarnings: string[] = [];
+      const exportProject: Project = stripMissingLuts(project, lutWarnings);
+      if (lutWarnings.length > 0) {
+        sink.send('export:warning', lutWarnings.join(' '));
+      }
+
+      // Build the FFmpeg command
+      let args: string[];
+      // Layers the graph could not render faithfully (a shape with no baked
+      // box, an advanced title degraded to drawtext). They ride the same
+      // `export:warning` channel as the LUT preflight, so every caller —
+      // the delivery panel's event listener and the agent's receipt alike —
+      // sees the shortfall instead of a plausible-looking wrong render.
+      const layerWarnings: string[] = [];
+      try {
+        args = this.buildFfmpegArgs(exportProject, options, width, height, fps, totalFrames, layerWarnings);
+      } catch (err) {
+        // Argument-building refusals (e.g. audio-only with no eligible audio)
+        // are user-facing; surface them through the same channel as progress.
+        const message = err instanceof Error ? err.message : String(err);
+        sink.send('export:error', message);
+        throw err;
+      }
+      for (const warning of layerWarnings) {
+        sink.send('export:warning', warning);
+      }
+      sink.send('export:progress', {
+        percent: 0,
+        frame: 0,
+        totalFrames,
+        fps: 0,
+        eta: 'Calculating...',
+      } satisfies ExportProgress);
+
       // Windows caps spawned command lines at 32,767 chars: a graph
       // past the conservative budget rides a temp script file instead
-      // (removed when the run settles, below).
+      // (the job removes its directory when the run settles, below).
       const preparedOrPromise = prepareFfmpegArgsForSpawn(args);
       const prepared = preparedOrPromise instanceof Promise ? await preparedOrPromise : preparedOrPromise;
       args = prepared.args;
-      filterScriptTempFile = prepared.tempFile;
+      job.filterScriptTempFile = prepared.tempFile;
       if (job.cancelled) {
         // Cancelled while the script file was being written: no process
-        // exists yet to kill, so report through the cancelled path here
-        // instead of spawning a render nobody wants. Both temp dirs die
-        // with the run, mirroring the settle cleanup below.
-        sink.send('export:error', 'Export cancelled');
-        if (filterScriptTempFile) {
-          await fs.rm(path.dirname(filterScriptTempFile), { recursive: true, force: true }).catch(() => {});
-        }
-        if (options.bakedTempDir) {
-          await fs.rm(options.bakedTempDir, { recursive: true, force: true }).catch(() => {});
-        }
-        return;
+        // exists yet to kill, so never spawn a render nobody wants. Report
+        // through the cancellation path (a distinct event, never a
+        // completion) and reject so the IPC wrapper answers failure. The
+        // outer finally sweeps this job's temp directories.
+        sink.send('export:cancelled', { outputPath });
+        throw new ExportCancelledError();
       }
       const run = new Promise<void>((resolve, reject) => {
         const proc = spawn('ffmpeg', args, {
@@ -283,8 +324,11 @@ export class Exporter {
         proc.on('close', (code) => {
           job.process = null;
           if (job.cancelled) {
-            sink.send('export:error', 'Export cancelled');
-            resolve();
+            // A cancellation is never a completion: report the dedicated
+            // cancel event and reject so callers cannot mistake it for a
+            // finished export. Temp cleanup happens in the settle hook below.
+            sink.send('export:cancelled', { outputPath });
+            reject(new ExportCancelledError());
             return;
           }
 
@@ -367,18 +411,19 @@ export class Exporter {
           reject(err);
         });
       });
-      void run.finally(() => {
-        if (filterScriptTempFile) {
-          void fs.rm(path.dirname(filterScriptTempFile), { recursive: true, force: true }).catch(() => {});
-        }
-        if (options.bakedTempDir) {
-          void fs.rm(options.bakedTempDir, { recursive: true, force: true }).catch(() => {});
-        }
-      });
       return await run;
     } finally {
+      // One settle point for every outcome — success, render failure, spawn
+      // failure, or cancellation (including a cancel that landed while the
+      // filter script was still being written, before any process existed) —
+      // so the filter-script directory and the baked-title directory can never
+      // outlive the run. The sweep is idempotent and scoped to THIS job's own
+      // recorded paths: an export that replaced this owner's map entry owns
+      // different directories, which this settling job cannot reach.
+      await cleanupJobTemps();
       // A later export from the same owner may already have replaced this
-      // job; only the owner's current job removes itself.
+      // job; only the owner's current job removes itself. The new job's
+      // process and temp paths are left completely untouched.
       if (this.jobs.get(owner) === job) this.jobs.delete(owner);
     }
   }
@@ -574,6 +619,13 @@ export function registerExportHandlers(
       await exporter.export(project, options, win.webContents, sessionId);
       return { success: true, outputPath };
     } catch (err: any) {
+      // A cancellation is a failed IPC call, never a success: the renderer
+      // must not treat a cancelled render as a delivered file. The
+      // `export:cancelled` event already told the panel why; the receipt
+      // carries the same flag for callers that only read the return value.
+      if (err instanceof ExportCancelledError) {
+        return { success: false, cancelled: true, error: err.message };
+      }
       return { success: false, error: err.message };
     }
   });

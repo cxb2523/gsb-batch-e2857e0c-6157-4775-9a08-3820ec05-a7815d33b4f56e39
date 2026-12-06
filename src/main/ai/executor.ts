@@ -2027,7 +2027,7 @@ export class ToolExecutor {
         // faithfully (a missing LUT, an unbaked shape, an advanced title
         // degraded to drawtext) is named in the receipt rather than dropped
         // silently by a zero exit code.
-        const events: { error?: string; bytes?: number; warnings: string[] } = { warnings: [] };
+        const events: { error?: string; bytes?: number; cancelled?: boolean; warnings: string[] } = { warnings: [] };
         const sink = {
           send: (channel: string, payload?: unknown) => {
             if (channel === 'export:complete') {
@@ -2035,6 +2035,12 @@ export class ToolExecutor {
             }
             if (channel === 'export:error') {
               events.error = typeof payload === 'string' ? payload : String(payload);
+            }
+            if (channel === 'export:cancelled') {
+              // A cancel is reported on its own channel so a cancelled run can
+              // never be mistaken for a completed one; the export promise also
+              // rejects, and the catch below names it in the receipt.
+              events.cancelled = true;
             }
             if (channel === 'export:warning') {
               events.warnings.push(typeof payload === 'string' ? payload : String(payload));
@@ -2066,6 +2072,7 @@ export class ToolExecutor {
           // that never delivered, so they ride the success receipt only.
           return {
             success: false,
+            ...(events.cancelled ? { cancelled: true } : {}),
             error: events.error ?? (err instanceof Error ? err.message : String(err)),
           };
         }

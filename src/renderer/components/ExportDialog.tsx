@@ -330,6 +330,11 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
       setOutputBytes(d.bytes ?? null);
       setIsExporting(false);
     });
+    const unsubCancelled = window.palmier.on('export:cancelled', () => {
+      // A cancelled render is neither a success nor an error: leave the
+      // error channel clear and just drop out of the exporting state.
+      setIsExporting(false);
+    });
     const unsubError = window.palmier.on('export:error', (msg: unknown) => {
       setError(msg as string);
       setIsExporting(false);
@@ -338,6 +343,7 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
     return () => {
       unsubProgress();
       unsubComplete();
+      unsubCancelled();
       unsubError();
     };
   }, []);
@@ -438,8 +444,15 @@ export function ExportPanel({ onClose }: ExportPanelProps) {
       exportCaptions: exportCaptions && hasTitles,
       ...(baked ? { bakedTitles: baked.bakedTitles, bakedTempDir: baked.bakedTempDir } : {}),
     });
-    if (startRes && !startRes.success && startRes.canceled) {
-      setIsExporting(false); // user closed the save dialog; not an error
+    if (startRes && !startRes.success) {
+      // Two distinct cancellations both end the run without an error message:
+      // the user dismissing the save dialog (`canceled`, before any render
+      // starts) and an in-flight cancellation (`cancelled`; the
+      // export:cancelled event has already reset the exporting state). Any
+      // other failure carries its reason onto the panel's error channel.
+      const wasCancelled = startRes.canceled === true || startRes.cancelled === true;
+      if (!wasCancelled && typeof startRes.error === 'string') setError(startRes.error);
+      setIsExporting(false);
     }
   }, [format, quality, hw, hdr, resIdx, projectWidth, projectHeight, projectFps, useRange, hasRange, rangeStart, rangeEnd]);
 

@@ -324,6 +324,7 @@ const api = {
       'export:progress',
       'export:complete',
       'export:error',
+      'export:cancelled',
       'export:warning',
       'ai:stream-token',
       'ai:stream-end',

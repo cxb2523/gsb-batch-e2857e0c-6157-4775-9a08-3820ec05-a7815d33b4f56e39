@@ -9,6 +9,7 @@ import path from 'path';
 import { ToolExecutor } from './executor';
 import { EditorController } from '../../shared/editor/controller';
 import type { ExportEventSink, ExportOptions } from '../media/exporter';
+import { ExportCancelledError } from '../media/exporter';
 
 /**
  * An absolute output path, built from the platform's own root.
@@ -79,6 +80,21 @@ describe('export_project', () => {
 
     expect(result.success).toBe(false);
     expect((result as { error?: string }).error).toContain('exit code 1');
+  });
+
+  it('receives a cancelled export as a failure with a cancelled flag, never a success', async () => {
+    // The exporter's cancellation contract: a dedicated export:cancelled
+    // event plus an ExportCancelledError rejection, and no completion event.
+    const runExport = vi.fn(async (_project, _options: ExportOptions, sink: ExportEventSink) => {
+      sink.send('export:cancelled', { outputPath: OUT });
+      throw new ExportCancelledError();
+    });
+    const { executor } = harness(runExport);
+
+    const result = await executor.execute('export_project', { outputPath: OUT });
+
+    expect(result.success).toBe(false);
+    expect(result).toMatchObject({ cancelled: true, error: 'Export cancelled' });
   });
 
   it('refuses a relative output path before starting a render', async () => {
