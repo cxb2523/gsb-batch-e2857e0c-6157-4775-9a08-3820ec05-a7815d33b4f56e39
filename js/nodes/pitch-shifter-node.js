@@ -21,13 +21,42 @@ export class PitchShiftNodeUI extends DSPNode {
         this.workletNode = null;
         this.deferredInit = false;
         this.latencySamples = 0;
+        this.latencyFromProcessor = false;
         this._bypassCleanupTimer = null;
+        this._bypassFaded = false;
+        // Monotonic generation counter: every init/removal invalidates older
+        // asynchronous worklet callbacks so they can never touch a retired graph.
+        this._audioEpoch = 0;
+        this._disposed = false;
 
         this.fftSize = PitchShiftNodeUI.defaultFFTSize;
         this.overlap = PitchShiftNodeUI.defaultOverlap;
     }
 
     initAudio(ctx) {
+        if (!ctx) return;
+
+        // Any worklet/graph left over from an earlier initialisation belongs to a
+        // superseded epoch; drop it before building the new one.
+        this._audioEpoch += 1;
+        this._disposed = false;
+        this.deferredInit = false;
+        this.latencyFromProcessor = false;
+        this._bypassFaded = false;
+        this._clearBypassCleanupTimer();
+        if (this.workletNode) {
+            try { this.workletNode.port.postMessage({ type: 'reset' }); } catch (e) { }
+            try { this.workletNode.port.onmessage = null; } catch (e) { }
+            try { this.workletNode.disconnect(); } catch (e) { }
+            this.workletNode = null;
+        }
+        [this.inputGain, this.outputGain, this.dryDelay, this.dryGain, this.wetGain, this.bypassGain]
+            .forEach((node) => {
+                if (!node) return;
+                try { node.disconnect(); } catch (e) { }
+            });
+        this.bypassGain = null;
+
         this.context = ctx;
 
         this.inputGain = ctx.createGain();
@@ -144,12 +173,37 @@ export class PitchShiftNodeUI extends DSPNode {
         }
     }
 
-    updateDryDelay(ctx) {
-        if (!this.dryDelay) return;
+    updateDryDelay(ctx, immediate) {
+        if (this._disposed || !this.dryDelay) return;
         const context = ctx || this.context;
-        if (!context) return;
+        if (!context || this.context !== context) return;
         const seconds = Math.min(0.9, Math.max(0, this.latencySamples / context.sampleRate));
-        this.dryDelay.delayTime.setTargetAtTime(seconds, context.currentTime, 0.02);
+        const param = this.dryDelay.delayTime;
+        const now = context.currentTime;
+        if (immediate) {
+            // Processor-reported latency is authoritative; apply it exactly.
+            if (typeof param.cancelScheduledValues === 'function') {
+                param.cancelScheduledValues(now);
+            }
+            param.setValueAtTime(seconds, now);
+        } else {
+            param.setTargetAtTime(seconds, now, 0.02);
+        }
+    }
+
+    /**
+     * True only while `ctx` is still the active context for this node and the
+     * captured audio epoch has not been superseded. Every asynchronous
+     * continuation (module-load callbacks, port messages, cleanup timers)
+     * checks this before touching the audio graph.
+     */
+    isCurrentGraph(ctx, epoch) {
+        return !this._disposed
+            && this._audioEpoch === epoch
+            && this.context === ctx
+            && !!this.inputGain
+            && !!this.outputGain
+            && !!this.wetGain;
     }
 
     prepareWorklet(ctx) {
@@ -158,37 +212,59 @@ export class PitchShiftNodeUI extends DSPNode {
             return;
         }
 
-        const attachIfReady = () => {
-            if (this.audioCtxActive(ctx) && !this.workletNode) {
-                this.attachWorklet(ctx);
-            }
+        // Capture the epoch owned by this initAudio() call. Everything below
+        // may complete later; anything resolved for a newer graph is discarded.
+        const epoch = this._audioEpoch;
+
+        const converge = () => {
+            if (!this.isCurrentGraph(ctx, epoch)) return;
+            this.convergeWorkletReady(ctx, epoch);
+            this.deferredInit = false;
         };
 
         if (PitchShiftNodeUI.isWorkletReady(ctx)) {
-            attachIfReady();
+            // Shared module already loaded for this context: converge now.
+            converge();
             return;
         }
 
+        if (this.deferredInit) {
+            // Already waiting on the shared load for this graph.
+            return;
+        }
         this.deferredInit = true;
+        // Module loading is shared per-context: N pitch nodes in the same
+        // context await the single addModule() call, then converge independently.
         PitchShiftNodeUI.ensureWorklet(ctx)
             .then(() => {
-                this.deferredInit = false;
-                attachIfReady();
+                if (!this.isCurrentGraph(ctx, epoch)) return;
+                converge();
             })
             .catch((err) => {
-                this.deferredInit = false;
+                // Module-load failure is context-wide state, so record it even if
+                // this node was already removed; but a retired node must stay silent.
                 PitchShiftNodeUI.markUnsupported(ctx);
+                if (!this.isCurrentGraph(ctx, epoch)) return;
+                this.deferredInit = false;
                 console.error('Pitch shifter worklet load failed', err);
             });
     }
 
-    audioCtxActive(ctx) {
-        return !!this.context && this.context === ctx;
-    }
+    /**
+     * Single convergence point for "worklet is ready". Idempotent: safe to call
+     * again if the module was already loaded.
+     */
+    convergeWorkletReady(ctx, epoch) {
+        if (!this.isCurrentGraph(ctx, epoch)) return;
+        if (this.workletNode) {
+            this.applyProcessorLatency(ctx, epoch);
+            this.fadeOutBypass(ctx, epoch);
+            return;
+        }
 
-    attachWorklet(ctx) {
+        let node = null;
         try {
-            this.workletNode = new AudioWorkletNode(ctx, 'hq-pitch-shifter', {
+            node = new AudioWorkletNode(ctx, 'hq-pitch-shifter', {
                 numberOfInputs: 1,
                 numberOfOutputs: 1,
                 outputChannelCount: [2],
@@ -203,63 +279,106 @@ export class PitchShiftNodeUI extends DSPNode {
             });
         } catch (err) {
             console.error('Pitch shifter worklet initialisation failed', err);
-            this.workletNode = null;
             return;
         }
 
-        this.inputGain.connect(this.workletNode);
-        this.workletNode.connect(this.wetGain);
+        this.workletNode = node;
 
-        if (this.bypassGain) {
-            const fadeEnd = ctx.currentTime + 0.05;
-            this.bypassGain.gain.setValueAtTime(this.bypassGain.gain.value, ctx.currentTime);
-            this.bypassGain.gain.linearRampToValueAtTime(0, fadeEnd);
-            if (this._bypassCleanupTimer) {
-                clearTimeout(this._bypassCleanupTimer);
-            }
-            this._bypassCleanupTimer = setTimeout(() => {
-                if (!this.audioCtxActive(ctx) || !this.bypassGain) return;
-                try { this.inputGain.disconnect(this.bypassGain); } catch (e) { }
-                try { this.bypassGain.disconnect(); } catch (e) { }
-                this.bypassGain = null;
-            }, 80);
-        }
+        // Install the message handler before posting anything so the processor's
+        // constructor latency report and the reply to `configure` are never lost.
+        node.port.onmessage = (event) => {
+            if (!this.isCurrentGraph(ctx, epoch)) return;
+            this.handleWorkletMessage(event.data, ctx, epoch);
+        };
+
+        this.inputGain.connect(node);
+        node.connect(this.wetGain);
 
         this.updatePitchParam(ctx);
         this.sendConfiguration();
 
-        this.workletNode.port.onmessage = (event) => {
-            this.handleWorkletMessage(event.data);
-        };
+        // Reconcile latency against the processor's authoritative value; the
+        // reply to `configure` always carries a fresh latency report.
+        this.applyProcessorLatency(ctx, epoch);
+        this.fadeOutBypass(ctx, epoch);
     }
 
     sendConfiguration() {
         if (!this.workletNode) return;
-        this.workletNode.port.postMessage({
-            type: 'configure',
-            fftSize: this.fftSize,
-            overlap: this.overlap
-        });
+        try {
+            this.workletNode.port.postMessage({
+                type: 'configure',
+                fftSize: this.fftSize,
+                overlap: this.overlap
+            });
+        } catch (e) { }
     }
 
-    handleWorkletMessage(data) {
+    applyProcessorLatency(ctx, epoch) {
+        // Align the dry path to whatever latency value is currently authoritative.
+        // Until the processor reports, that is the local estimate.
+        if (!this.isCurrentGraph(ctx, epoch)) return;
+        this.updateDryDelay(ctx, this.latencyFromProcessor);
+    }
+
+    handleWorkletMessage(data, ctx, epoch) {
+        if (!this.isCurrentGraph(ctx, epoch)) return;
         if (!data || typeof data !== 'object') return;
         if (data.type === 'latency') {
             const samples = Number(data.samples);
-            if (Number.isFinite(samples)) {
+            if (Number.isFinite(samples) && samples >= 0) {
+                // Processor-reported latency is authoritative over the estimate.
                 this.latencySamples = samples;
-                this.updateDryDelay();
+                this.latencyFromProcessor = true;
+                this.updateDryDelay(ctx, true);
+                this.fadeOutBypass(ctx, epoch);
             }
         }
     }
 
-    onRemoved() {
+    /**
+     * Smoothly fade the unprocessed bypass path out once the wet path is live.
+     * Runs at most once per epoch; the cleanup timer is owned by this node and
+     * cancelled on removal.
+     */
+    fadeOutBypass(ctx, epoch) {
+        if (!this.isCurrentGraph(ctx, epoch)) return;
+        if (this._bypassFaded || !this.bypassGain) return;
+        this._bypassFaded = true;
+
+        const gainParam = this.bypassGain.gain;
+        const now = ctx.currentTime;
+        const startValue = typeof gainParam.value === 'number' ? gainParam.value : 1;
+        try { gainParam.cancelScheduledValues(now); } catch (e) { }
+        gainParam.setValueAtTime(startValue, now);
+        gainParam.linearRampToValueAtTime(0, now + 0.05);
+
+        this._clearBypassCleanupTimer();
+        this._bypassCleanupTimer = setTimeout(() => {
+            this._bypassCleanupTimer = null;
+            if (!this.isCurrentGraph(ctx, epoch)) return;
+            const bypass = this.bypassGain;
+            this.bypassGain = null;
+            if (!bypass) return;
+            try { this.inputGain.disconnect(bypass); } catch (e) { }
+            try { bypass.disconnect(); } catch (e) { }
+        }, 80);
+    }
+
+    _clearBypassCleanupTimer() {
         if (this._bypassCleanupTimer) {
             clearTimeout(this._bypassCleanupTimer);
             this._bypassCleanupTimer = null;
         }
+    }
 
+    onRemoved() {
+        // Invalidate every pending async continuation before tearing down.
+        this._disposed = true;
+        this._audioEpoch += 1;
+        this._clearBypassCleanupTimer();
         this.deferredInit = false;
+        this.latencyFromProcessor = false;
 
         if (this.workletNode) {
             try { this.workletNode.port.postMessage({ type: 'reset' }); } catch (e) { }

@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Pitch Shifter E2E</title>
+</head>
+<body>
+    <h1>Pitch Shifter E2E</h1>
+    <pre id="log"></pre>
+    <script type="module">
+        import { PitchShiftNodeUI } from '../js/nodes/pitch-shifter-node.js';
+
+        const logEl = document.getElementById('log');
+        const log = (msg) => {
+            logEl.textContent += msg + '\n';
+            console.log(msg);
+        };
+
+        // Instrument AudioWorkletNode construction so we can prove retired
+        // nodes never build one.
+        const RealWorkletNode = window.AudioWorkletNode;
+        let workletCreated = 0;
+        window.AudioWorkletNode = class extends RealWorkletNode {
+            constructor(...args) {
+                super(...args);
+                workletCreated += 1;
+            }
+        };
+        // Ensure the node module sees our subclass.
+        AudioWorkletNode = window.AudioWorkletNode;
+
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        async function waitFor(predicate, timeout = 3000, step = 20) {
+            const start = performance.now();
+            while (performance.now() - start < timeout) {
+                if (predicate()) return true;
+                await wait(step);
+            }
+            return false;
+        }
+
+        // Headless Chrome has no rendered audio timeline, so AudioParam.value
+        // never reflects scheduled automation. Record the scheduling calls
+        // instead and assert on those.
+        const paramOps = new WeakMap(); // AudioParam -> [{op, args}]
+        function recordParamOp(param, op, args) {
+            let list = paramOps.get(param);
+            if (!list) { list = []; paramOps.set(param, list); }
+            list.push({ op, args });
+        }
+        for (const [name, arity] of [['setValueAtTime', 2], ['setTargetAtTime', 3],
+            ['cancelScheduledValues', 1], ['linearRampToValueAtTime', 2]]) {
+            const original = AudioParam.prototype[name];
+            if (!original) continue;
+            AudioParam.prototype[name] = function (...args) {
+                recordParamOp(this, name, args);
+                return original.apply(this, args);
+            };
+        }
+        function lastOpFor(param, op) {
+            const list = paramOps.get(param) || [];
+            for (let i = list.length - 1; i >= 0; i--) {
+                if (list[i].op === op) return list[i];
+            }
+            return null;
+        }
+        function expectInstantDelay(param, samples, sampleRate) {
+            const expected = samples / sampleRate;
+            const set = lastOpFor(param, 'setValueAtTime');
+            const cancelled = lastOpFor(param, 'cancelScheduledValues');
+            return set && cancelled
+                && Math.abs(set.args[0] - expected) < 1e-9;
+        }
+
+        const results = [];
+        function check(name, cond, detail) {
+            results.push({ name, pass: !!cond, detail: detail || '' });
+            log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? ' :: ' + detail : ''}`);
+        }
+
+        async function makeCtx() {
+            const ctx = new AudioContext({ latencyHint: 'interactive' });
+            if (ctx.state === 'suspended') {
+                try { await ctx.resume(); } catch (e) { }
+            }
+            // The app's worklet path is relative ("js/worklets/..."). Resolve it
+            // against the repo root so this harness can live under validation/.
+            const realAdd = ctx.audioWorklet.addModule.bind(ctx.audioWorklet);
+            ctx.audioWorklet.addModule = (path) => realAdd('/' + String(path).replace(/^\/+/, ''));
+            return ctx;
+        }
+
+        async function run() {
+            // ---- Case 1: node created after a live context, module pending ----
+            {
+                const ctx = await makeCtx();
+                const app = { audioCtx: ctx };
+                const node = new PitchShiftNodeUI(0, 0, app);
+                node.initAudio(ctx);
+
+                const estimate = 2048 - 2048 / 4; // 1536
+                node.setMix(1);
+                node.setSemitones(12);
+
+                const ready = await waitFor(() => node.workletNode, 4000);
+                check('worklet attaches after module ready', ready);
+
+                // Latency report must land on the dry delay exactly.
+                const converged = await waitFor(() => node.latencyFromProcessor, 2000);
+                check('processor latency adopted', converged,
+                    `latencySamples=${node.latencySamples} (local estimate was ${estimate})`);
+
+                // AudioParam.value updates immediately for setValueAtTime (the
+                // authoritative latency path), unlike setTargetAtTime smoothing.
+                if (converged) {
+                    const expected = node.latencySamples / ctx.sampleRate;
+                    const set = lastOpFor(node.dryDelay.delayTime, 'setValueAtTime');
+                    check('dry delay equals processor-reported latency',
+                        set && Math.abs(set.args[0] - expected) < 1e-9,
+                        `scheduled=${set && set.args[0]}, expected=${expected}, samples=${node.latencySamples}`);
+                }
+
+                // Bypass fades out and is released after the fade completes.
+                const bypassFaded = await waitFor(() => node.bypassGain === null, 2000);
+                check('bypass path removed after fade', bypassFaded);
+
+                check('mix scheduling preserved (dry target 0, wet target 1)',
+                    (() => {
+                        const dry = lastOpFor(node.dryGain.gain, 'setTargetAtTime');
+                        const wet = lastOpFor(node.wetGain.gain, 'setTargetAtTime');
+                        return dry && wet
+                            && Math.abs(dry.args[0] - 0) < 1e-9
+                            && Math.abs(wet.args[0] - 1) < 1e-9;
+                    })(),
+                    `dryTarget=${lastOpFor(node.dryGain.gain, 'setTargetAtTime')?.args[0]}, ` +
+                    `wetTarget=${lastOpFor(node.wetGain.gain, 'setTargetAtTime')?.args[0]}`);
+                check('pitch ratio preserved (one octave -> 2)',
+                    Math.abs(node.pitchRatio - 2) < 1e-9, `ratio=${node.pitchRatio}`);
+
+                node.onRemoved();
+                ctx.close();
+            }
+
+            // ---- Case 2: node removed while the shared load is still pending ----
+            {
+                const ctx = await makeCtx();
+                const app = { audioCtx: ctx };
+                const node = new PitchShiftNodeUI(0, 0, app);
+                node.initAudio(ctx);
+                const createdBefore = workletCreated;
+                node.onRemoved();
+
+                const moduleReady = await waitFor(() => PitchShiftNodeUI.isWorkletReady(ctx), 4000);
+                check('shared module eventually loads after removal', moduleReady);
+                await wait(400);
+
+                check('retired node never built a worklet', node.workletNode === null,
+                    `workletCreated delta=${workletCreated - createdBefore}`);
+                check('no AudioWorkletNode constructed for retired node',
+                    workletCreated === createdBefore,
+                    `createdBefore=${createdBefore}, now=${workletCreated}`);
+                check('retired node has no bypass gain', node.bypassGain === null);
+                check('retired node has no input gain', node.inputGain === null);
+                ctx.close();
+            }
+
+            // ---- Case 3: two nodes share one module load, align independently ----
+            {
+                const ctx = await makeCtx();
+                const app = { audioCtx: ctx };
+                let addModuleCalls = 0;
+                const realAdd = ctx.audioWorklet.addModule.bind(ctx.audioWorklet);
+                ctx.audioWorklet.addModule = (path) => {
+                    addModuleCalls += 1;
+                    return realAdd(path);
+                };
+
+                const a = new PitchShiftNodeUI(0, 0, app);
+                const b = new PitchShiftNodeUI(200, 0, app);
+                a.initAudio(ctx);
+                b.initAudio(ctx);
+
+                check('module load shared once', addModuleCalls === 1, `calls=${addModuleCalls}`);
+
+                const bothReady = await waitFor(
+                    () => a.workletNode && b.workletNode && a.latencyFromProcessor && b.latencyFromProcessor,
+                    4000);
+                check('both nodes converge independently', bothReady);
+                check('module still loaded once', addModuleCalls === 1, `calls=${addModuleCalls}`);
+                check('nodes have distinct worklets', a.workletNode !== b.workletNode);
+
+                for (const node of [a, b]) {
+                    if (!node.latencyFromProcessor) continue;
+                    check('each node aligns its dry delay',
+                        expectInstantDelay(node.dryDelay.delayTime, node.latencySamples, ctx.sampleRate),
+                        `samples=${node.latencySamples}, expected=${node.latencySamples / ctx.sampleRate}`);
+                }
+
+                a.onRemoved();
+                b.onRemoved();
+                ctx.close();
+            }
+
+            // ---- Case 4: reload the graph, stale callbacks stay inert ----
+            {
+                const ctx = await makeCtx();
+                const app = { audioCtx: ctx };
+                const oldNode = new PitchShiftNodeUI(0, 0, app);
+                oldNode.initAudio(ctx);
+                oldNode.onRemoved();
+
+                const createdBefore = workletCreated;
+                const newNode = new PitchShiftNodeUI(200, 0, app);
+                newNode.initAudio(ctx);
+
+                const ok = await waitFor(() => newNode.latencyFromProcessor, 4000);
+                check('current node aligns after reload', ok,
+                    `newNode latencySamples=${newNode.latencySamples}`);
+                check('only the current node created a worklet',
+                    workletCreated - createdBefore === 1,
+                    `delta=${workletCreated - createdBefore}`);
+                check('old node stays empty after reload', oldNode.workletNode === null && oldNode.bypassGain === null);
+
+                newNode.onRemoved();
+                ctx.close();
+            }
+        }
+
+        run().then(() => {
+            const failed = results.filter((r) => !r.pass).length;
+            log(failed ? `${failed} E2E check(s) FAILED` : 'All E2E checks passed.');
+            try {
+                fetch('/report', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ results, failed })
+                });
+            } catch (e) { }
+        }).catch((err) => {
+            log('E2E harness crashed: ' + (err && err.stack ? err.stack : err));
+            try {
+                fetch('/report', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ results, failed: 1, error: String(err) })
+                });
+            } catch (e) { }
+        });
+    </script>
+</body>
+</html>
