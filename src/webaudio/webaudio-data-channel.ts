@@ -64,10 +64,15 @@ export class WebAudioDataChannel extends AudioWorkletNode implements IDataChanne
     try {
       return await this.sendMessage(type, data, signal);
     } catch (error) {
+      // プロセッサ側から届いた AbortError はそのまま識別可能な形で伝播させる
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        console.warn(`[WebAudioDataChannel:${this.instanceName}] ${operationName || type} aborted`);
+        throw error;
+      }
       if (error instanceof Error && error.message === 'Operation aborted') {
         const name = operationName || type;
         console.warn(`[WebAudioDataChannel:${this.instanceName}] ${name} aborted`);
-        throw new Error(`${name} aborted`);
+        throw new DOMException(`${name} aborted`, 'AbortError');
       }
       throw error;
     }
@@ -89,7 +94,13 @@ export class WebAudioDataChannel extends AudioWorkletNode implements IDataChanne
     if (type === 'result') {
       operation.resolve(data);
     } else if (type === 'error') {
-      operation.reject(new Error(data.message));
+      // プロセッサ側の AbortError は name を添えて送られてくる。
+      // メインスレッドでも name === 'AbortError' で識別できるよう復元する。
+      if (data?.name === 'AbortError') {
+        operation.reject(new DOMException(data.message ?? 'Aborted', 'AbortError'));
+      } else {
+        operation.reject(new Error(data.message));
+      }
     } else {
       console.warn(`[WebAudioDataChannel:${this.instanceName}] Unhandled message type: ${type}`);
       operation.reject(new Error(`Unhandled message type: ${type}`));
@@ -163,11 +174,13 @@ export class WebAudioDataChannel extends AudioWorkletNode implements IDataChanne
   
   async reset(): Promise<void> {
     await this.sendMessage('abort', {});
-    // Clear pending operations with proper AbortSignal cleanup
+    // Clear pending operations with proper AbortSignal cleanup.
+    // 保留中の呼び出しはリセットによって中止されたものとして、
+    // 識別可能な AbortError で完了させる。
     for (const [_id, operation] of this.pendingOperations) {
       console.warn(`[WebAudioDataChannel:${this.instanceName}] Resetting operation: ${_id}`);
       this.cleanupOperation(operation);
-      operation.reject(new Error('DataChannel reset'));
+      operation.reject(new DOMException('DataChannel reset', 'AbortError'));
     }
     this.pendingOperations.clear();
     await this.sendMessage('reset', {});

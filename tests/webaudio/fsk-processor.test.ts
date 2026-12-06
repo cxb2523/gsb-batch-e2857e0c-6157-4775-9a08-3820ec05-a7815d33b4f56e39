@@ -123,7 +123,7 @@ describe('FSKProcessor', () => {
     expect(mockPort.postMessage).toHaveBeenCalledWith({
       id: 'test-4',
       type: 'error',
-      data: { message: 'Unknown message type: unknown' }
+      data: { name: 'Error', message: 'Unknown message type: unknown' }
     });
   });
 
