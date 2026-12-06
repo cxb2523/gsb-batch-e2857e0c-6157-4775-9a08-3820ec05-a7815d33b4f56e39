@@ -14,7 +14,6 @@ export default class ROscillator extends RScheduledSource {
 
     this.instantiateNode = this.instantiateNode.bind(this);
     this.readyToPlay = true;
-    this.onEnded = this.onEnded.bind(this);
   }
 
   onEnded(e) {
@@ -23,19 +22,20 @@ export default class ROscillator extends RScheduledSource {
   }
 
   instantiateNode() {
-    if (!this.node || this.playbackScheduled === false) {
-      this.node = this.context.audio.createOscillator();
-      this.node.addEventListener('ended', this.onEnded);
+    const node = this.context.audio.createOscillator();
 
-      if (this.props.periodicWave) {
-        this.node.setPeriodicWave(this.props.periodicWave);
-      }
+    this.node = node;
+    this.attachEndedListener(node);
 
-      this.context.nodes.set(this.props.identifier, this.node);
+    if (this.props.periodicWave) {
+      node.setPeriodicWave(this.props.periodicWave);
     }
 
-    this.updateParams = this.updateParams.bind(this);
+    this.context.nodes.set(this.props.identifier, node);
+
     this.updateParams(this.props);
+
+    return node;
   }
 
   componentWillMount() {
@@ -46,7 +46,7 @@ export default class ROscillator extends RScheduledSource {
   componentWillReceiveProps(nextProps) {
     super.componentWillReceiveProps(nextProps);
 
-    if (this.props.periodicWave !== nextProps.periodicWave) {
+    if (this.props.periodicWave !== nextProps.periodicWave && this.node) {
       this.node.setPeriodicWave(nextProps.periodicWave);
     }
   }

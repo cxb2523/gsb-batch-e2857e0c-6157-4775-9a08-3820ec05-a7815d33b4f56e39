@@ -11,7 +11,6 @@ export default class RConstantSource extends RScheduledSource {
 
     this.instantiateNode = this.instantiateNode.bind(this);
     this.readyToPlay = true;
-    this.onEnded = this.onEnded.bind(this);
   }
 
   onEnded(e) {
@@ -20,15 +19,16 @@ export default class RConstantSource extends RScheduledSource {
   }
 
   instantiateNode() {
-    if (!this.node || this.playbackScheduled === false) {
-      this.node = this.context.audio.createConstantSource();
-      this.node.addEventListener('ended', this.onEnded);
+    const node = this.context.audio.createConstantSource();
 
-      this.context.nodes.set(this.props.identifier, this.node);
-    }
+    this.node = node;
+    this.attachEndedListener(node);
 
-    this.updateParams = this.updateParams.bind(this);
+    this.context.nodes.set(this.props.identifier, node);
+
     this.updateParams(this.props);
+
+    return node;
   }
 
   componentWillMount() {

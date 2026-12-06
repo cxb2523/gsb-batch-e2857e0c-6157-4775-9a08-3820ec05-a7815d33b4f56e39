@@ -14,27 +14,32 @@ export default class RBufferSource extends RScheduledSource {
       playbackRate: props.playbackRate || 1
     };
 
-    this.onEnded = this.onEnded.bind(this);
     this.instantiateNode = this.instantiateNode.bind(this);
   }
 
+  /**
+   * Creates a brand new AudioBufferSourceNode for the current props.
+   *
+   * The RScheduledSource lifecycle calls this both on mount and whenever the
+   * current node has to be replaced (natural end or a scheduling-prop change);
+   * the caller is responsible for disposing the previous node first.
+   */
   instantiateNode() {
-    if (!this.node) {
-      this.node = this.context.audio.createBufferSource();
-      this.node.addEventListener('ended', this.onEnded);
+    const node = this.context.audio.createBufferSource();
 
-      this.context.nodes.set(this.props.identifier, this.node);
-    }
+    this.node = node;
+    this.attachEndedListener(node);
+    this.context.nodes.set(this.props.identifier, node);
 
-    this.updateParams = this.updateParams.bind(this);
     this.updateParams(this.props);
+
+    return node;
   }
 
-  // we need to make a new AudioBufferSourceNode after playback ends
+  // RScheduledSource rebuilds the node and reconnects it on natural end;
+  // here we only forward the consumer-facing callback.
   onEnded(e) {
     super.onEnded(e);
-    this.instantiateNode();
-    this.connectToAllDestinations(this.props.destination, this.node);
     if (this.props.onEnded) this.props.onEnded(e);
   }
 
@@ -48,6 +53,7 @@ export default class RBufferSource extends RScheduledSource {
     super.componentDidMount();
   }
 
+  // we need to make a new AudioBufferSourceNode after playback ends
   shouldStartWithPropsChange(prevProps, currentProps) {
     return prevProps.buffer !== currentProps.buffer;
   }
