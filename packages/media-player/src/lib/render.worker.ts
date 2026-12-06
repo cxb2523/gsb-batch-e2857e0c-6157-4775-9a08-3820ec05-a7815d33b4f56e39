@@ -15,12 +15,21 @@ type FrameMessage = {
   clear: boolean;
 };
 
+/** Clear message requesting an empty canvas presentation. */
+type ClearMessage = {
+  type: 'clear';
+};
+
 /** Disposal message requesting worker shutdown. */
 type DisposeMessage = {
   type: 'dispose';
 };
 
-type WorkerMessage = InitMessage | FrameMessage | DisposeMessage;
+type WorkerMessage =
+  | InitMessage
+  | FrameMessage
+  | ClearMessage
+  | DisposeMessage;
 
 let renderCanvas: OffscreenCanvas | null = null;
 let renderContext: OffscreenCanvasRenderingContext2D | null = null;
@@ -57,6 +66,15 @@ self.addEventListener('message', (event: MessageEvent<WorkerMessage>) => {
     }
 
     renderContext.putImageData(imageData, 0, 0);
+    return;
+  }
+
+  if (message.type === 'clear') {
+    if (!renderCanvas || !renderContext) {
+      return;
+    }
+
+    renderContext.clearRect(0, 0, renderCanvas.width, renderCanvas.height);
     return;
   }
 

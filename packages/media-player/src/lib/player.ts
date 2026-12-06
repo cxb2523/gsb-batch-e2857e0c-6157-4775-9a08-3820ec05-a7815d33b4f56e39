@@ -83,6 +83,30 @@ export interface PlayerStateChangeDetail {
   next: PlayerState;
 }
 
+/** Reason a load request was invalidated before it could finish. */
+export type PlayerLoadAbortReason = 'superseded' | 'disposed';
+
+/**
+ * Rejection used to signal that a load never became (or stopped being) the
+ * active request. It is a control-flow signal rather than a playback failure:
+ * the player never enters `error` status and never emits an `error` event for
+ * it, so callers can distinguish stale loads from genuine load failures.
+ */
+export class PlayerLoadAbortedError extends Error {
+  readonly code = 'LOAD_ABORTED' as const;
+  readonly abortReason: PlayerLoadAbortReason;
+
+  constructor({ reason }: { reason: PlayerLoadAbortReason }) {
+    super(
+      reason === 'disposed'
+        ? 'Load was aborted because the player was disposed.'
+        : 'Load was aborted because a newer load request superseded it.',
+    );
+    this.name = 'PlayerLoadAbortedError';
+    this.abortReason = reason;
+  }
+}
+
 type CdgCorePlayerAsyncLoad = CDGPlayer & {
   loadAsync?: (args: { data: Uint8Array }) => Promise<CDGPlayer>;
 };
@@ -117,6 +141,13 @@ export class CdgPlayer extends EventTarget {
   private state: PlayerState = createInitialState();
   private currentObjectUrl: string | null = null;
   private hasGraphicsTrack = false;
+
+  /** Monotonic token identifying the most recently started load request. */
+  private loadSequence = 0;
+  /** Abort controller for the in-flight loader work of the current request. */
+  private activeLoadController: AbortController | null = null;
+  /** Set to true once {@link dispose} runs; blocks all late async writes. */
+  private disposed = false;
 
   /**
    * Creates a player bound to canvas/audio elements and optional strategy overrides.
@@ -193,19 +224,18 @@ export class CdgPlayer extends EventTarget {
   /**
    * Loads track assets and prepares playback for either karaoke (audio+graphics)
    * or audio-only content.
+   *
+   * Loads follow last-request-wins semantics: starting a new load invalidates
+   * any request still in flight. Invalidated requests reject with a
+   * {@link PlayerLoadAbortedError}, never mutate player state or allocated
+   * resources, and never move the player into `error` status.
    */
   async load({
     input,
     loaderOptions,
     autoplay = false,
   }: PlayerLoadOptions): Promise<LoadedTrack> {
-    this.applyState({ status: 'loading' });
-    this.logger.debug({
-      message: 'load:start',
-      inputKind: input.kind,
-      loadTransport: this.loadTransport,
-      autoplay,
-    });
+    const { requestId, signal } = this.beginLoadRequest();
 
     try {
       const useWorkerLoader = this.shouldUseWorkerLoader();
@@ -218,7 +248,9 @@ export class CdgPlayer extends EventTarget {
       const effectiveLoaderOptions: LoaderOptions = {
         ...(loaderOptions ?? {}),
         debug: loaderOptions?.debug ?? this.debug,
+        requestId: `cdg-player-load-${requestId}`,
       };
+      effectiveLoaderOptions.signal = signal;
 
       if (useWorkerLoader) {
         try {
@@ -232,6 +264,10 @@ export class CdgPlayer extends EventTarget {
             sourceSummary: loadedTrack.sourceSummary,
           });
         } catch (errorValue: unknown) {
+          if (this.isRequestStale({ requestId })) {
+            throw this.createStaleRequestError();
+          }
+
           this.logger.debug({ message: 'load:worker-error', errorValue });
           if (!this.shouldFallbackToMainThreadLoad({ errorValue })) {
             throw errorValue;
@@ -261,7 +297,16 @@ export class CdgPlayer extends EventTarget {
         });
       }
 
-      await this.attachLoadedTrack({ loadedTrack });
+      if (this.isRequestStale({ requestId })) {
+        throw this.createStaleRequestError();
+      }
+
+      await this.attachLoadedTrack({ loadedTrack, requestId });
+
+      if (this.isRequestStale({ requestId })) {
+        throw this.createStaleRequestError();
+      }
+
       this.applyState({
         status: 'ready',
         trackId: loadedTrack.trackId,
@@ -269,6 +314,10 @@ export class CdgPlayer extends EventTarget {
 
       if (autoplay) {
         await this.play();
+
+        if (this.isRequestStale({ requestId })) {
+          throw this.createStaleRequestError();
+        }
       }
 
       this.logger.debug({
@@ -278,10 +327,25 @@ export class CdgPlayer extends EventTarget {
 
       return loadedTrack;
     } catch (errorValue: unknown) {
+      if (this.isRequestStale({ requestId })) {
+        // Stale requests are expected control flow: surface a recognizable
+        // rejection without touching state, the error event, or resources.
+        this.logger.debug({
+          message: 'load:aborted',
+          requestId,
+          disposed: this.disposed,
+        });
+        throw this.createStaleRequestError();
+      }
+
       this.logger.error({ message: 'load:error', errorValue });
       this.applyState({ status: 'error' });
       this.dispatchEvent(new CustomEvent('error', { detail: { errorValue } }));
       throw errorValue;
+    } finally {
+      if (this.activeLoadController && this.loadSequence === requestId) {
+        this.activeLoadController = null;
+      }
     }
   }
 
@@ -289,6 +353,9 @@ export class CdgPlayer extends EventTarget {
    * Starts media playback and, when graphics exist, advances CDG frame playback.
    */
   async play(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
     this.logger.debug({
       message: 'play:called',
       currentTime: this.activeMedia.currentTime,
@@ -299,6 +366,9 @@ export class CdgPlayer extends EventTarget {
     });
     try {
       await this.audioEngine.play();
+      if (this.disposed) {
+        return;
+      }
       this.logger.debug({
         message: 'play:resolved',
         currentTime: this.activeMedia.currentTime,
@@ -310,6 +380,9 @@ export class CdgPlayer extends EventTarget {
     } catch (err) {
       this.logger.debug({ message: 'play:error', errorValue: err });
     }
+    if (this.disposed) {
+      return;
+    }
     if (this.hasGraphicsTrack) {
       this.cdgPlayer.play();
     }
@@ -320,6 +393,9 @@ export class CdgPlayer extends EventTarget {
    * Pauses media playback and, when graphics exist, pauses CDG frame playback.
    */
   pause(): void {
+    if (this.disposed) {
+      return;
+    }
     this.audioEngine.pause();
     if (this.hasGraphicsTrack) {
       this.cdgPlayer.stop();
@@ -334,6 +410,9 @@ export class CdgPlayer extends EventTarget {
    * Stops playback and rewinds to beginning.
    */
   stop(): void {
+    if (this.disposed) {
+      return;
+    }
     this.pause();
     this.audioEngine.stop();
     if (this.hasGraphicsTrack) {
@@ -350,6 +429,9 @@ export class CdgPlayer extends EventTarget {
    * are present.
    */
   seek({ percentage }: { percentage: number }): void {
+    if (this.disposed) {
+      return;
+    }
     if (
       !Number.isFinite(this.activeMedia.duration) ||
       this.activeMedia.duration <= 0
@@ -424,10 +506,31 @@ export class CdgPlayer extends EventTarget {
    * Releases player resources and event listeners.
    */
   dispose(): void {
+    // Mark disposal first so any load that settles afterwards is treated as
+    // stale and cannot write state or allocate Object URLs.
+    this.disposed = true;
+    this.invalidateActiveLoad({ reason: 'disposed' });
+
     this.logger.debug({ message: 'dispose:start' });
-    this.stop();
+
+    // Direct teardown: the public transport methods no-op once disposed.
+    try {
+      this.audioEngine.pause();
+      this.audioEngine.stop();
+    } catch (errorValue: unknown) {
+      this.logger.debug({ message: 'dispose:audio-teardown-error', errorValue });
+    }
+    if (this.hasGraphicsTrack) {
+      this.cdgPlayer.stop();
+    }
+
     this.unbindMediaListeners({ media: this.activeMedia });
     this.releaseObjectUrl();
+    this.detachMediaSource({ media: this.audio });
+    if (this.video) {
+      this.detachMediaSource({ media: this.video });
+    }
+    this.renderer.clear();
 
     if (this.ownsLoader) {
       this.logger.debug({ message: 'dispose:loader' });
@@ -446,58 +549,69 @@ export class CdgPlayer extends EventTarget {
 
   private async attachLoadedTrack({
     loadedTrack,
+    requestId,
   }: {
     loadedTrack: LoadedTrack;
+    requestId: number;
   }): Promise<void> {
     const resolvedMediaKind: LoadedTrackMediaKind =
       loadedTrack.mediaKind ?? 'audio';
     const resolvedMediaMimeType =
       loadedTrack.mediaMimeType ?? loadedTrack.audioMimeType;
 
-    const nextMedia = this.resolveMediaElementForTrack({ loadedTrack });
-    if (this.activeMedia !== nextMedia) {
-      this.unbindMediaListeners({ media: this.activeMedia });
-      this.activeMedia = nextMedia;
+    // Capture the element this request targets. All later cleanup must use
+    // this local reference so a stale request never touches an element a
+    // newer request has since taken over.
+    const targetMedia = this.resolveMediaElementForTrack({ loadedTrack });
+    if (this.activeMedia !== targetMedia) {
+      const previousMedia = this.activeMedia;
+      this.unbindMediaListeners({ media: previousMedia });
+      this.activeMedia = targetMedia;
 
-      const cachedEngine = this.audioEnginesByMedia.get(this.activeMedia);
+      const cachedEngine = this.audioEnginesByMedia.get(targetMedia);
       if (cachedEngine) {
         this.audioEngine = cachedEngine;
         this.logger.debug({
           message: 'audioEngine:reused',
           mode: this.audioEngine.mode,
-          media: this.activeMedia,
+          media: targetMedia,
         });
       } else {
         this.logger.debug({
           message: 'audioEngine:create',
-          media: this.activeMedia,
+          media: targetMedia,
         });
         this.audioEngine = createAudioEngine({
-          media: this.activeMedia,
+          media: targetMedia,
           mode: this.audioEngineMode,
           debug: this.debug,
         });
-        this.audioEnginesByMedia.set(this.activeMedia, this.audioEngine);
+        this.audioEnginesByMedia.set(targetMedia, this.audioEngine);
         this.logger.debug({
           message: 'audioEngine:created',
           mode: this.audioEngine.mode,
-          media: this.activeMedia,
+          media: targetMedia,
         });
       }
 
       this.logger.debug({
         message: 'attachLoadedTrack:active-media-switched',
-        src: this.activeMedia.src,
-        paused: this.activeMedia.paused,
-        readyState: this.activeMedia.readyState,
-        media: this.activeMedia,
+        src: targetMedia.src,
+        paused: targetMedia.paused,
+        readyState: targetMedia.readyState,
+        media: targetMedia,
       });
 
-      this.bindMediaListeners({ media: this.activeMedia });
+      this.bindMediaListeners({ media: targetMedia });
       this.logger.debug({
         message: 'bindMediaListeners',
-        media: this.activeMedia,
+        media: targetMedia,
       });
+
+      // Release any source the player previously set on the element we are
+      // switching away from so audio and video never both hold a playable src.
+      this.releaseObjectUrl();
+      this.detachMediaSource({ media: previousMedia });
     }
 
     this.activeMediaKind = resolvedMediaKind;
@@ -513,7 +627,7 @@ export class CdgPlayer extends EventTarget {
     });
 
     this.hasGraphicsTrack =
-      loadedTrack.hasGraphics && loadedTrack.cdgBytes !== null;
+      Boolean(loadedTrack.hasGraphics) && loadedTrack.cdgBytes !== null;
 
     if (this.hasGraphicsTrack && loadedTrack.cdgBytes) {
       const corePlayer = this.cdgPlayer as CdgCorePlayerAsyncLoad;
@@ -525,9 +639,20 @@ export class CdgPlayer extends EventTarget {
         this.cdgPlayer.load({ data: loadedTrack.cdgBytes });
       }
 
+      if (this.isRequestStale({ requestId })) {
+        return;
+      }
+
       this.cdgPlayer.reset().render();
     } else {
-      this.cdgPlayer.reset().render();
+      // No graphics stream for this track: reset CDG state and make sure no
+      // lyric frame from the previous track remains on the visible canvas.
+      this.cdgPlayer.reset();
+      this.renderer.clear();
+    }
+
+    if (this.isRequestStale({ requestId })) {
+      return;
     }
 
     const mediaBlob = new Blob([loadedTrack.audioBuffer], {
@@ -537,7 +662,7 @@ export class CdgPlayer extends EventTarget {
     if (
       resolvedMediaKind === 'video' &&
       !canElementPlayMimeType({
-        media: this.activeMedia,
+        media: targetMedia,
         mimeType: resolvedMediaMimeType,
       })
     ) {
@@ -546,27 +671,40 @@ export class CdgPlayer extends EventTarget {
       );
     }
 
-    this.currentObjectUrl = URL.createObjectURL(mediaBlob);
-    this.activeMedia.src = this.currentObjectUrl;
-    this.activeMedia.load();
+    const objectUrl = URL.createObjectURL(mediaBlob);
+    this.currentObjectUrl = objectUrl;
+    targetMedia.src = objectUrl;
+    targetMedia.load();
 
     if (resolvedMediaKind === 'video') {
       await this.waitForMediaCanPlay({
-        media: this.activeMedia,
+        media: targetMedia,
         mediaKind: resolvedMediaKind,
       });
+
+      if (this.isRequestStale({ requestId })) {
+        // A newer request may already have taken over this element. Only undo
+        // the binding this request created and revoke the URL it owns. If the
+        // element has been rebound, the newer request owns the URL lifecycle.
+        if (targetMedia.getAttribute('src') === objectUrl) {
+          this.detachMediaSource({ media: targetMedia });
+          URL.revokeObjectURL(objectUrl);
+        }
+        if (this.currentObjectUrl === objectUrl) {
+          this.currentObjectUrl = null;
+        }
+        return;
+      }
     }
 
-    if (this.activeMedia === this.audio && this.video) {
+    if (targetMedia === this.audio && this.video) {
       this.video.pause();
-      this.video.removeAttribute('src');
-      this.video.load();
+      this.detachMediaSource({ media: this.video });
     }
 
-    if (this.activeMedia === this.video) {
+    if (targetMedia === this.video) {
       this.audio.pause();
-      this.audio.removeAttribute('src');
-      this.audio.load();
+      this.detachMediaSource({ media: this.audio });
     }
 
     this.logger.debug({
@@ -583,6 +721,73 @@ export class CdgPlayer extends EventTarget {
 
     URL.revokeObjectURL(this.currentObjectUrl);
     this.currentObjectUrl = null;
+  }
+
+  /**
+   * Removes a player-assigned source from a media element so it does not keep
+   * a playable Object URL after a switch, stale load, or disposal.
+   */
+  private detachMediaSource({ media }: { media: HTMLMediaElement }): void {
+    media.pause();
+    media.removeAttribute('src');
+    media.load();
+  }
+
+  /**
+   * Starts a new load request, invalidating any request that is still in
+   * flight. Returns the token that uniquely identifies this request and the
+   * AbortSignal backing its loader work.
+   */
+  private beginLoadRequest(): { requestId: number; signal: AbortSignal } {
+    const requestId = this.loadSequence + 1;
+    this.loadSequence = requestId;
+    this.invalidateActiveLoad({ reason: 'superseded' });
+    const controller = new AbortController();
+    this.activeLoadController = controller;
+
+    this.applyState({ status: 'loading' });
+    this.logger.debug({
+      message: 'load:start',
+      requestId,
+      loadTransport: this.loadTransport,
+    });
+
+    return { requestId, signal: controller.signal };
+  }
+
+  /**
+   * Aborts loader work backing the current in-flight request, if any.
+   */
+  private invalidateActiveLoad({
+    reason,
+  }: {
+    reason: PlayerLoadAbortReason;
+  }): void {
+    const controller = this.activeLoadController;
+    if (!controller) {
+      return;
+    }
+
+    this.activeLoadController = null;
+    if (!controller.signal.aborted) {
+      controller.abort(
+        new PlayerLoadAbortedError({ reason }),
+      );
+    }
+  }
+
+  /**
+   * A request is stale when a newer load has started or the player was
+   * disposed. Stale requests must never mutate player state or resources.
+   */
+  private isRequestStale({ requestId }: { requestId: number }): boolean {
+    return this.disposed || requestId !== this.loadSequence;
+  }
+
+  private createStaleRequestError(): PlayerLoadAbortedError {
+    return new PlayerLoadAbortedError({
+      reason: this.disposed ? 'disposed' : 'superseded',
+    });
   }
 
   private resolveMediaElementForTrack({
@@ -737,6 +942,10 @@ export class CdgPlayer extends EventTarget {
   }
 
   private applyState(nextStatePatch: Partial<PlayerState>): void {
+    if (this.disposed) {
+      return;
+    }
+
     const previous = this.state;
     const next = { ...previous, ...nextStatePatch };
     this.state = next;
@@ -753,6 +962,9 @@ export class CdgPlayer extends EventTarget {
   }
 
   private handleTimeUpdate = (): void => {
+    if (this.disposed) {
+      return;
+    }
     const timeMs = asMilliseconds({ seconds: this.activeMedia.currentTime });
     const durationMs = asMilliseconds({ seconds: this.activeMedia.duration });
     // Audio timeline is always tracked; CDG sync is only needed when graphics exist.
@@ -763,6 +975,9 @@ export class CdgPlayer extends EventTarget {
   };
 
   private handlePlay = (): void => {
+    if (this.disposed) {
+      return;
+    }
     this.logger.debug({
       message: 'handlePlay',
       currentTime: this.activeMedia.currentTime,
@@ -775,6 +990,9 @@ export class CdgPlayer extends EventTarget {
   };
 
   private handlePause = (): void => {
+    if (this.disposed) {
+      return;
+    }
     this.logger.debug({
       message: 'handlePause',
       currentTime: this.activeMedia.currentTime,
@@ -789,6 +1007,9 @@ export class CdgPlayer extends EventTarget {
   };
 
   private handleEnded = (): void => {
+    if (this.disposed) {
+      return;
+    }
     this.logger.debug({
       message: 'handleEnded',
       currentTime: this.activeMedia.currentTime,

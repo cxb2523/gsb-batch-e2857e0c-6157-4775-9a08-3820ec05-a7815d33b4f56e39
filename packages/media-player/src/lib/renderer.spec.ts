@@ -47,6 +47,10 @@ describe('renderer', () => {
     expect(clearRect).toHaveBeenCalledWith(0, 0, 300, 216);
     expect(drawImage).toHaveBeenCalledOnce();
 
+    renderer.clear();
+    expect(clearRect).toHaveBeenLastCalledWith(0, 0, 300, 216);
+    expect(clearRect).toHaveBeenCalledTimes(2);
+
     renderer.dispose();
   });
 
@@ -122,6 +126,10 @@ describe('renderer', () => {
 
     const worker = (renderer as unknown as { worker: MockWorker }).worker;
     expect(worker.postMessage).toHaveBeenCalled();
+
+    worker.postMessage.mockClear();
+    renderer.clear();
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'clear' });
 
     renderer.dispose();
     expect(worker.terminate).toHaveBeenCalledOnce();

@@ -1,4 +1,4 @@
-import { CdgPlayer } from './player.js';
+import { CdgPlayer, PlayerLoadAbortedError } from './player.js';
 import { vi } from 'vitest';
 describe('CdgPlayer teardown and re-init sequence', () => {
   let canvas: HTMLCanvasElement;
@@ -1688,5 +1688,595 @@ describe('player', () => {
     ).rejects.toThrow('Unable to load video media in this browser.');
 
     player.dispose();
+  });
+});
+
+describe('CdgPlayer last-request-wins load semantics', () => {
+  const PACKET_SIZE_FOR_SPEC = 24;
+
+  const makeTrack = (
+    overrides: Partial<loaderModule.LoadedTrack> = {},
+  ): loaderModule.LoadedTrack => ({
+    trackId: 'track',
+    sourceSummary: 'track.zip',
+    audioBuffer: new ArrayBuffer(8),
+    mediaKind: 'audio',
+    mediaMimeType: 'audio/mpeg',
+    audioMimeType: 'audio/mpeg',
+    hasGraphics: false,
+    cdgBytes: null,
+    metadata: { title: 'Title', artist: 'Artist', album: 'Album' },
+    warnings: [],
+    ...overrides,
+  });
+
+  /** Manual deferred so a test can decide when each loader call settles. */
+  type PendingLoad = {
+    promise: Promise<loaderModule.LoadedTrack>;
+    resolve: (track: loaderModule.LoadedTrack) => void;
+    reject: (error: unknown) => void;
+  };
+
+  const createDeferred = (): PendingLoad => {
+    let resolve!: (track: loaderModule.LoadedTrack) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<loaderModule.LoadedTrack>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const flushMicrotasks = (): Promise<void> =>
+    new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+  const installCanvasContext = (): {
+    clearRect: ReturnType<typeof vi.fn>;
+    drawImage: ReturnType<typeof vi.fn>;
+  } => {
+    const clearRect = vi.fn();
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+      () =>
+        ({
+          imageSmoothingEnabled: false,
+          clearRect,
+          drawImage,
+          createImageData: vi.fn(
+            () =>
+              ({
+                data: new Uint8ClampedArray(300 * 216 * 4),
+                width: 300,
+                height: 216,
+              }) as unknown as ImageData,
+          ),
+          putImageData: vi.fn(),
+        }) as unknown as CanvasRenderingContext2D,
+    );
+    return { clearRect, drawImage };
+  };
+
+  const installObjectUrlSpies = (): {
+    created: string[];
+    revoked: string[];
+  } => {
+    const created: string[] = [];
+    const revoked: string[] = [];
+    let sequence = 0;
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      const url = `blob:track-${sequence + 1}`;
+      sequence += 1;
+      created.push(url);
+      return url;
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation((url: string) => {
+      revoked.push(url);
+    });
+    return { created, revoked };
+  };
+
+  beforeEach(() => {
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {
+      return;
+    });
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(
+      async () => {
+        return;
+      },
+    );
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('lets only the latest load win when the first load finishes last', async () => {
+    const { clearRect } = installCanvasContext();
+    const { created, revoked } = installObjectUrlSpies();
+
+    const firstLoad = createDeferred();
+    const secondLoad = createDeferred();
+    const loaderCalls: Array<{
+      signal: AbortSignal | undefined;
+      requestId: string | undefined;
+    }> = [];
+    const mockLoader = {
+      load: vi.fn(({ options }: { options?: loaderModule.LoaderOptions }) => {
+        loaderCalls.push({
+          signal: options?.signal,
+          requestId: options?.requestId,
+        });
+        const pending = loaderCalls.length === 1 ? firstLoad : secondLoad;
+        return pending.promise;
+      }),
+      probe: vi.fn(),
+      cancel: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as loaderModule.CdgLoader;
+
+    const canvas = document.createElement('canvas');
+    const audio = document.createElement('audio');
+    vi.spyOn(audio, 'load').mockImplementation(() => {
+      return;
+    });
+
+    const player = new CdgPlayer({
+      canvas,
+      audio,
+      loader: mockLoader,
+      loadTransport: 'main-thread',
+    });
+    const onError = vi.fn();
+    player.addEventListener('error', onError);
+
+    const firstTrack = makeTrack({
+      trackId: 'first-track',
+      hasGraphics: true,
+      cdgBytes: new Uint8Array(24),
+    });
+    const secondTrack = makeTrack({
+      trackId: 'second-track',
+      hasGraphics: false,
+      cdgBytes: null,
+    });
+
+    // Kick off two loads back-to-back; the first one has not resolved yet.
+    const firstLoadPromise = player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(24) },
+    });
+    const secondLoadPromise = player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(32) },
+    });
+
+    expect(player.getState().status).toBe('loading');
+    expect(loaderCalls).toHaveLength(2);
+    // Starting the second load must cancel the first request's loader work.
+    expect(loaderCalls[0]?.signal?.aborted).toBe(true);
+    expect(loaderCalls[1]?.signal?.aborted).toBe(false);
+    expect(loaderCalls[0]?.requestId).not.toBe(loaderCalls[1]?.requestId);
+
+    // The newer request resolves first.
+    secondLoad.resolve(secondTrack);
+    await secondLoadPromise;
+
+    expect(player.getState().status).toBe('ready');
+    expect(player.getState().trackId).toBe('second-track');
+    expect(player['activeMedia']).toBe(audio);
+
+    // The stale request then resolves successfully but must not apply.
+    firstLoad.resolve(firstTrack);
+    await expect(firstLoadPromise).rejects.toBeInstanceOf(
+      PlayerLoadAbortedError,
+    );
+    await flushMicrotasks();
+
+    // State still reflects the second track.
+    expect(player.getState().status).toBe('ready');
+    expect(player.getState().trackId).toBe('second-track');
+    expect(player['hasGraphicsTrack']).toBe(false);
+    expect(audio.getAttribute('src')).toBe('blob:track-1');
+
+    // Only the winning load created an Object URL, and it is still live.
+    expect(created).toEqual(['blob:track-1']);
+    expect(revoked).toEqual([]);
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
+    expect(clearRect).toHaveBeenCalled();
+
+    // A superseded load is a control-flow rejection, not a player error.
+    expect(onError).not.toHaveBeenCalled();
+    expect(player.getState().status).not.toBe('error');
+
+    player.dispose();
+  });
+
+  it('clears the canvas and releases sources when switching from a CDG track to an audio-only track', async () => {
+    const { clearRect, drawImage } = installCanvasContext();
+    const { created, revoked } = installObjectUrlSpies();
+
+    const tracks = [
+      makeTrack({
+        trackId: 'cdg-track',
+        hasGraphics: true,
+        cdgBytes: new Uint8Array(PACKET_SIZE_FOR_SPEC * 3),
+      }),
+      makeTrack({
+        trackId: 'audio-only-track',
+        hasGraphics: false,
+        cdgBytes: null,
+      }),
+    ];
+    let loadIndex = 0;
+    const mockLoader = {
+      load: vi.fn(async () => {
+        const track = tracks[loadIndex] ?? tracks[tracks.length - 1];
+        loadIndex += 1;
+        return track;
+      }),
+      probe: vi.fn(),
+      cancel: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as loaderModule.CdgLoader;
+
+    const canvas = document.createElement('canvas');
+    const audio = document.createElement('audio');
+    const audioLoad = vi.spyOn(audio, 'load').mockImplementation(() => {
+      return;
+    });
+    vi.spyOn(audio, 'pause').mockImplementation(() => {
+      return;
+    });
+
+    const player = new CdgPlayer({
+      canvas,
+      audio,
+      loader: mockLoader,
+      loadTransport: 'main-thread',
+    });
+
+    await player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(24) },
+    });
+
+    expect(player.getState().trackId).toBe('cdg-track');
+    expect(player['hasGraphicsTrack']).toBe(true);
+    expect(audio.getAttribute('src')).toBe('blob:track-1');
+    expect(created).toEqual(['blob:track-1']);
+    const drawCallsAfterCdg = drawImage.mock.calls.length;
+    expect(drawCallsAfterCdg).toBeGreaterThan(0);
+
+    await player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(32) },
+    });
+
+    // The audio-only track wins and exposes no graphics state.
+    expect(player.getState().status).toBe('ready');
+    expect(player.getState().trackId).toBe('audio-only-track');
+    expect(player['hasGraphicsTrack']).toBe(false);
+
+    // The old Object URL was released before the new one was created.
+    expect(revoked).toContain('blob:track-1');
+    expect(created).toEqual(['blob:track-1', 'blob:track-2']);
+    expect(audio.getAttribute('src')).toBe('blob:track-2');
+
+    // Switching to a non-graphics track clears the previous lyric frame and
+    // does not draw another CDG frame.
+    expect(clearRect).toHaveBeenCalled();
+    expect(drawImage.mock.calls.length).toBe(drawCallsAfterCdg);
+
+    // Switching tracks rebinds the element through its load lifecycle.
+    expect(audioLoad).toHaveBeenCalledTimes(2);
+    expect(audio.getAttribute('src')).toBe('blob:track-2');
+
+    player.dispose();
+
+    // dispose revokes the final live Object URL and detaches the element src.
+    expect(revoked).toContain('blob:track-2');
+    expect(audio.getAttribute('src')).toBeNull();
+  });
+
+  it('never writes state or creates resources when a load settles after dispose', async () => {
+    installCanvasContext();
+    const { created, revoked } = installObjectUrlSpies();
+
+    const pendingLoad = createDeferred();
+    const mockLoader = {
+      load: vi.fn(() => pendingLoad.promise),
+      probe: vi.fn(),
+      cancel: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as loaderModule.CdgLoader;
+
+    const canvas = document.createElement('canvas');
+    const audio = document.createElement('audio');
+    vi.spyOn(audio, 'load').mockImplementation(() => {
+      return;
+    });
+
+    const player = new CdgPlayer({
+      canvas,
+      audio,
+      loader: mockLoader,
+      loadTransport: 'main-thread',
+    });
+    const onError = vi.fn();
+    player.addEventListener('error', onError);
+
+    const loadPromise = player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(24) },
+    });
+
+    expect(player.getState().status).toBe('loading');
+    player.dispose();
+
+    // The in-flight loader work was cancelled when disposal ran.
+    const loaderCall = vi.mocked(mockLoader.load).mock.calls[0];
+    expect(loaderCall?.[0]?.options?.signal?.aborted).toBe(true);
+
+    // A late successful result must be discarded.
+    pendingLoad.resolve(
+      makeTrack({
+        trackId: 'late-track',
+        hasGraphics: true,
+        cdgBytes: new Uint8Array(24),
+      }),
+    );
+    const rejection = await loadPromise.catch((error: unknown) => error);
+    expect(rejection).toBeInstanceOf(PlayerLoadAbortedError);
+    expect(
+      (rejection as PlayerLoadAbortedError).abortReason,
+    ).toBe('disposed');
+    await flushMicrotasks();
+
+    // Nothing was attached, no Object URL was created or leaked.
+    expect(created).toEqual([]);
+    expect(revoked).toEqual([]);
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(player.getState().status).not.toBe('error');
+    expect(player.getState().trackId).toBeNull();
+    expect(onError).not.toHaveBeenCalled();
+    expect(audio.getAttribute('src')).toBeNull();
+  });
+
+  it('discards a late failure after dispose without an error event or error state', async () => {
+    installCanvasContext();
+    installObjectUrlSpies();
+
+    const pendingLoad = createDeferred();
+    const mockLoader = {
+      load: vi.fn(() => pendingLoad.promise),
+      probe: vi.fn(),
+      cancel: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as loaderModule.CdgLoader;
+
+    const canvas = document.createElement('canvas');
+    const audio = document.createElement('audio');
+    vi.spyOn(audio, 'load').mockImplementation(() => {
+      return;
+    });
+
+    const player = new CdgPlayer({
+      canvas,
+      audio,
+      loader: mockLoader,
+      loadTransport: 'main-thread',
+    });
+    const onError = vi.fn();
+    player.addEventListener('error', onError);
+
+    const loadPromise = player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(24) },
+    });
+    player.dispose();
+
+    const lateFailure = new Error('late decode failure');
+    pendingLoad.reject(lateFailure);
+
+    const rejection = await loadPromise.catch((error: unknown) => error);
+    expect(rejection).toBeInstanceOf(PlayerLoadAbortedError);
+    expect(
+      (rejection as PlayerLoadAbortedError).abortReason,
+    ).toBe('disposed');
+    expect(rejection).not.toBe(lateFailure);
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(player.getState().status).not.toBe('error');
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it('keeps audio and video elements from simultaneously holding a playable source', async () => {
+    installCanvasContext();
+    const { created } = installObjectUrlSpies();
+
+    const tracks: loaderModule.LoadedTrack[] = [
+      makeTrack({
+        trackId: 'cdg-audio',
+        hasGraphics: true,
+        cdgBytes: new Uint8Array(24),
+      }),
+      makeTrack({
+        trackId: 'video-track',
+        mediaKind: 'video',
+        mediaMimeType: 'video/mp4',
+        audioMimeType: 'video/mp4',
+      }),
+      makeTrack({
+        trackId: 'audio-again',
+        hasGraphics: true,
+        cdgBytes: new Uint8Array(24),
+      }),
+    ];
+    let loadIndex = 0;
+    const mockLoader = {
+      load: vi.fn(async () => {
+        const track = tracks[loadIndex] ?? tracks[tracks.length - 1];
+        loadIndex += 1;
+        return track;
+      }),
+      probe: vi.fn(),
+      cancel: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as loaderModule.CdgLoader;
+
+    const canvas = document.createElement('canvas');
+    const audio = document.createElement('audio');
+    const video = document.createElement('video');
+    vi.spyOn(audio, 'load').mockImplementation(() => {
+      return;
+    });
+    vi.spyOn(video, 'canPlayType').mockReturnValue('probably');
+    vi.spyOn(video, 'load').mockImplementation(() => {
+      Object.defineProperty(video, 'readyState', {
+        configurable: true,
+        value: HTMLMediaElement.HAVE_ENOUGH_DATA,
+      });
+      Object.defineProperty(video, 'videoWidth', {
+        configurable: true,
+        value: 1280,
+      });
+      Object.defineProperty(video, 'videoHeight', {
+        configurable: true,
+        value: 720,
+      });
+    });
+
+    const player = new CdgPlayer({
+      canvas,
+      audio,
+      video,
+      loader: mockLoader,
+      loadTransport: 'main-thread',
+    });
+
+    await player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(24) },
+    });
+    expect(audio.getAttribute('src')).toBe('blob:track-1');
+    expect(video.getAttribute('src')).toBeNull();
+
+    await player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(24) },
+    });
+    expect(player['activeMedia']).toBe(video);
+    expect(video.getAttribute('src')).toBe('blob:track-2');
+    expect(audio.getAttribute('src')).toBeNull();
+
+    await player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(24) },
+    });
+    expect(player['activeMedia']).toBe(audio);
+    expect(audio.getAttribute('src')).toBe('blob:track-3');
+    expect(video.getAttribute('src')).toBeNull();
+
+    expect(created).toEqual([
+      'blob:track-1',
+      'blob:track-2',
+      'blob:track-3',
+    ]);
+
+    player.dispose();
+    expect(audio.getAttribute('src')).toBeNull();
+    expect(video.getAttribute('src')).toBeNull();
+  });
+
+  it('does not clobber a newer video binding when an older video canplay arrives late', async () => {
+    installCanvasContext();
+    const { created, revoked } = installObjectUrlSpies();
+
+    const firstVideo = makeTrack({
+      trackId: 'first-video',
+      mediaKind: 'video',
+      mediaMimeType: 'video/mp4',
+      audioMimeType: 'video/mp4',
+    });
+    const secondVideo = makeTrack({
+      trackId: 'second-video',
+      mediaKind: 'video',
+      mediaMimeType: 'video/mp4',
+      audioMimeType: 'video/mp4',
+    });
+
+    const firstLoad = createDeferred();
+    const secondLoad = createDeferred();
+    let call = 0;
+    const mockLoader = {
+      load: vi.fn(() => {
+        call += 1;
+        return call === 1 ? firstLoad.promise : secondLoad.promise;
+      }),
+      probe: vi.fn(),
+      cancel: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as loaderModule.CdgLoader;
+
+    const canvas = document.createElement('canvas');
+    const audio = document.createElement('audio');
+    const video = document.createElement('video');
+    vi.spyOn(audio, 'load').mockImplementation(() => {
+      return;
+    });
+    vi.spyOn(video, 'canPlayType').mockReturnValue('probably');
+    let readyStateValue: number = HTMLMediaElement.HAVE_METADATA;
+    Object.defineProperty(video, 'readyState', {
+      configurable: true,
+      get: () => readyStateValue,
+    });
+    Object.defineProperty(video, 'videoWidth', {
+      configurable: true,
+      value: 1280,
+    });
+    Object.defineProperty(video, 'videoHeight', {
+      configurable: true,
+      value: 720,
+    });
+    const videoLoad = vi.spyOn(video, 'load').mockImplementation(() => {
+      return;
+    });
+
+    const player = new CdgPlayer({
+      canvas,
+      audio,
+      video,
+      loader: mockLoader,
+      loadTransport: 'main-thread',
+    });
+
+    // The first request attaches its URL and then blocks waiting for canplay.
+    const firstPromise = player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(24) },
+    });
+    firstLoad.resolve(firstVideo);
+    await flushMicrotasks();
+    expect(video.getAttribute('src')).toBe('blob:track-1');
+    expect(videoLoad).toHaveBeenCalledTimes(1);
+
+    // A second load starts while the first is still waiting, then fully binds.
+    const secondPromise = player.load({
+      input: { kind: 'arrayBuffer', arrayBuffer: new ArrayBuffer(32) },
+    });
+    secondLoad.resolve(secondVideo);
+    readyStateValue = HTMLMediaElement.HAVE_FUTURE_DATA;
+    await secondPromise;
+
+    expect(player.getState().trackId).toBe('second-video');
+    expect(video.getAttribute('src')).toBe('blob:track-2');
+    expect(created).toEqual(['blob:track-1', 'blob:track-2']);
+    // The first URL was released when the second request rebound the element;
+    // the second URL stays live.
+    expect(revoked).toEqual(['blob:track-1']);
+
+    // The stale request's canplay listener finally fires. Its cleanup must not
+    // remove the second request's binding or revoke its live URL.
+    video.dispatchEvent(new Event('canplay'));
+    await expect(firstPromise).rejects.toBeInstanceOf(PlayerLoadAbortedError);
+    expect(video.getAttribute('src')).toBe('blob:track-2');
+    expect(player.getState().trackId).toBe('second-video');
+    expect(revoked).toEqual(['blob:track-1']);
+
+    player.dispose();
+    expect(video.getAttribute('src')).toBeNull();
+    expect(revoked).toEqual(['blob:track-1', 'blob:track-2']);
   });
 });

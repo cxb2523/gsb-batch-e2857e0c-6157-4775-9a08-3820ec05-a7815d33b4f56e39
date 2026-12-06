@@ -7,6 +7,8 @@ export type PlayerRenderMode = 'auto' | 'main-thread' | 'worker';
 export interface CdgRenderer {
   readonly mode: 'main-thread' | 'worker';
   render(args: { renderContext: CdgRenderContext }): void;
+  /** Clears the visible canvas so no frame from a previous track remains. */
+  clear(): void;
   dispose(): void;
 }
 
@@ -23,6 +25,10 @@ type WorkerFrameMessage = {
   height: number;
   pixels: ArrayBuffer;
   clear: boolean;
+};
+
+type WorkerClearMessage = {
+  type: 'clear';
 };
 
 type WorkerDisposeMessage = {
@@ -80,6 +86,10 @@ class MainThreadRenderer implements CdgRenderer {
     });
   }
 
+  clear(): void {
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+  }
+
   dispose(): void {
     // Main-thread renderer has no external resources.
   }
@@ -133,6 +143,11 @@ class WorkerRenderer implements CdgRenderer {
     };
 
     this.worker.postMessage(frameMessage, [pixelCopy.buffer]);
+  }
+
+  clear(): void {
+    const message: WorkerClearMessage = { type: 'clear' };
+    this.worker.postMessage(message);
   }
 
   dispose(): void {
