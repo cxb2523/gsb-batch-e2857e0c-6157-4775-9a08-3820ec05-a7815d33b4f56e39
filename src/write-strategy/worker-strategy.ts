@@ -144,11 +144,12 @@ export class WorkerBufferWriteStrategy<FillerParam> implements BufferWriteStrate
 
   /**
    * Stops the strategy.
+   * Safe to call more than once: only the first call terminates the worker,
+   * later calls are no-ops, so a manual stop racing the worker's automatic
+   * stop cannot terminate the same worker twice.
    */
   onStopped(): void {
-    if (!this._context) {
-      throw new Error('Invalid state: context is null.')
-    }
-    this._context.stopped()
+    this._context?.stopped()
+    this._context = null
   }
 }

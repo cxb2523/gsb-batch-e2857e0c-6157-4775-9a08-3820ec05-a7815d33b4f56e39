@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Made `OutputStreamNode.stop()` idempotent. Whether the stop is requested manually or automatically by the timed/worker strategy when a filler returns `false`, the node now performs a single teardown (strategy cleanup, `disconnect()`, port close), and every pending or subsequent `stop()` call resolves when that teardown completes instead of resolving early or hanging.
+- Made `WorkerBufferWriteStrategy.onStopped()` safe to call more than once: the worker is terminated once and repeated calls are no-ops, matching the timed strategy.
+- Processor messages arriving on the main thread after teardown, and duplicate stop messages arriving on the worklet thread after it closed its port, are now safely ignored instead of throwing.
+- Fixed underrun accounting on stop: the `OutputStreamProcessor` now includes the current render block's silence before evaluating the stop condition and settles any accumulated underrun frames before posting the final `stop` message. The total reported by `UnderrunEvent` now equals the sum of every underrun episode, including an underrun still in progress when the stop frame position is reached.
+
+### Added
+
+- Added a browser-free Node verification entry point under `example/stop-verification/` (`npm run verify:stop` in the example) that exercises the automatic vs. manual stop paths and underrun settlement against the compiled library.
+
 ## [2.0.3] - 2026-11-20
 
 ### Changed

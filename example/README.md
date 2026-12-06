@@ -25,6 +25,17 @@ To run the example, follow these steps:
 
 3. **Open in Browser**: Open your browser and navigate to the URL provided by Vite (usually `http://localhost:5173`).
 
+## Verifying Stop and Underrun Behavior
+
+The [`stop-verification`](./stop-verification/README.md) directory contains a
+browser-free Node harness that compares the automatic (filler-driven) and
+manual `stop()` shutdown paths and checks the processor's underrun settlement.
+After building the library, run it from this directory:
+
+```bash
+npm run verify:stop
+```
+
 ## Example Code
 
 This example demonstrates how to manually write audio frames to a buffer using different strategies.

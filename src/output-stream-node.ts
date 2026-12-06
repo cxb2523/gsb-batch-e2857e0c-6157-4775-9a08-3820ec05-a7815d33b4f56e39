@@ -28,6 +28,10 @@ export class OutputStreamNode extends AudioWorkletNode {
   private readonly _totalReadFrames: BigUint64Array
   private readonly _strategy: BufferWriteStrategy
   private _state: StreamState = 'ready'
+  // Resolvers for every stop() call waiting for the processor's final 'stop' message.
+  // A single shutdown sequence resolves all of them, whether stop was requested
+  // manually by the user or automatically by the write strategy.
+  private readonly _stopResolvers: Array<() => void> = []
 
   /**
    * Creates an instance of OutputStreamNode.
@@ -95,6 +99,12 @@ export class OutputStreamNode extends AudioWorkletNode {
    * Stop the node processing at a given frame position.
    * Returns a Promise that resolves when the node has completely stopped.
    * The node is disconnected once stopping is complete.
+   *
+   * This method is idempotent: it may be called any number of times, including
+   * concurrently with an automatic stop triggered by the write strategy (when a
+   * filler returns false). Whichever request arrives first starts the single
+   * shutdown sequence, and every pending and subsequent call resolves when that
+   * sequence completes.
    * @param framePosition - The frame position at which to stop the processing, in frames.
    *                   If framePosition is 0 or if the current playback frame position has already passed the specified value,
    *                   the node will stop immediately.
@@ -102,26 +112,39 @@ export class OutputStreamNode extends AudioWorkletNode {
    */
   public stop(framePosition: bigint = BigInt(0)): Promise<void> {
     switch (this._state) {
-      case 'started':
-        return new Promise((resolve) => {
-          this._state = 'stopping'
-          const message: MessageToProcessor = { type: 'stop', framePosition: framePosition }
-          this.port.postMessage(message)
-          this.addEventListener(StopEvent.type, () => {
-            resolve()
-          }, { once: true })
-        })
-      case 'ready':
-        this.handleStopped()
-        break
-      case 'stopped':
-        break
+      case 'started': {
+        // First stop request (manual or triggered by the write strategy):
+        // arm the shared completion promise and ask the processor to stop.
+        const promise = this.createStopPromise()
+        this._state = 'stopping'
+        const message: MessageToProcessor = { type: 'stop', framePosition }
+        this.port.postMessage(message)
+        return promise
+      }
       case 'stopping':
-        break
+        // A stop is already in flight (for example an automatic stop racing with
+        // a manual stop()). Join the same completion instead of starting a second
+        // shutdown sequence.
+        return this.createStopPromise()
+      case 'ready':
+        // Playback never started: tear down synchronously.
+        this.handleStopped()
+        return Promise.resolve()
+      case 'stopped':
+        return Promise.resolve()
       default:
         throw new Error(`Cannot stop playback. Current state: ${this._state}`)
     }
-    return Promise.resolve()
+  }
+
+  /**
+   * Creates a promise that resolves when the single shutdown sequence completes.
+   * @returns A promise backed by the shared stop resolver list.
+   */
+  private createStopPromise(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this._stopResolvers.push(resolve)
+    })
   }
 
   /**
@@ -129,6 +152,11 @@ export class OutputStreamNode extends AudioWorkletNode {
    * @param event - The message event from the processor.
    */
   private handleMessage(event: MessageEvent<MessageToAudioNode>): void {
+    // Messages arriving after teardown (for example a stop message that was already
+    // queued when the port was closed) are ignored instead of turning into errors.
+    if (this._state === 'stopped') {
+      return
+    }
     switch (event.data.type) {
       case 'stop':
         this.handleStopped()
@@ -145,13 +173,23 @@ export class OutputStreamNode extends AudioWorkletNode {
   /**
    * Handles the stopping of the node.
    * Disconnects the node and closes the port.
+   * This runs exactly once: both the processor's 'stop' message and a stop() call
+   * made before playback started can reach this point, but all further calls are
+   * no-ops and every waiting stop() caller is resolved.
    */
-  private handleStopped() {
+  private handleStopped(): void {
+    if (this._state === 'stopped') {
+      return
+    }
     this._strategy.onStopped()
     this.disconnect()
     this.port.close()
     this.port.onmessage = null
     this._state = 'stopped'
+    const resolvers = this._stopResolvers.splice(0)
+    resolvers.forEach((resolve) => {
+      resolve()
+    })
   }
 
   /**

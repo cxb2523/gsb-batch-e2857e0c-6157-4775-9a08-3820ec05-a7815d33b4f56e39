@@ -12,6 +12,10 @@ class OutputStreamProcessor extends AudioWorkletProcessor {
   private _shouldStop = false
   private _stopFramePosition: bigint | undefined
   private _underrunFrameCount = 0
+  // Becomes true once the final 'stop' message has been posted and the port closed.
+  // Any message delivered afterwards (for example a duplicate stop request racing
+  // with the automatic stop) must be ignored rather than throwing.
+  private _stopped = false
 
   /**
    * Creates an instance of OutputStreamProcessor.
@@ -28,6 +32,10 @@ class OutputStreamProcessor extends AudioWorkletProcessor {
    * @param event - The message event from the audio node.
    */
   private handleMessage(event: MessageEvent<MessageToProcessor>): void {
+    // Duplicate or late stop requests after shutdown must not raise an error.
+    if (this._stopped) {
+      return
+    }
     if (event.data.type !== 'stop') {
       throw new Error(`Unexpected message type: ${event.data.type}`)
     }
@@ -90,17 +98,25 @@ class OutputStreamProcessor extends AudioWorkletProcessor {
       return frameCount
     })
     const totalFrames = this._frameReader.totalFrames
-    this.checkStopCondition(totalFrames)
-    if (this._shouldStop) {
-      this.updateUnderrun()
-      this.port.postMessage({ type: 'stop', totalProcessedFrames: totalFrames } as MessageToAudioNode)
-      this.port.close()
-      return false
-    }
     const underrunFrames = output[0].length - readFrames
     // It seems process may be called before connect?
     if (totalFrames !== BigInt(0)) {
+      // Account for this block's silence before evaluating the stop condition, so that
+      // an underrun still in progress when the stop frame position is reached is
+      // settled in the same accounting period instead of being reported short.
+      // A full block (underrunFrames === 0) also flushes any completed episode here.
       this.updateUnderrun(underrunFrames)
+    }
+    this.checkStopCondition(totalFrames)
+    if (this._shouldStop) {
+      // Settle any accumulated underrun frames before exiting. The total reported by
+      // UnderrunEvent then always equals the sum of every underrun episode, including
+      // the final one that is still in progress when the stop frame is reached.
+      this.updateUnderrun()
+      this.port.postMessage({ type: 'stop', totalProcessedFrames: totalFrames } as MessageToAudioNode)
+      this._stopped = true
+      this.port.close()
+      return false
     }
     return true
   }
