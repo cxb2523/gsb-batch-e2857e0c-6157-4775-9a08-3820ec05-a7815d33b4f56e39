@@ -12,6 +12,7 @@ var audioBuffer = null;
 var analysisData = null;
 var audioCtx = null;
 var sourceNode = null;
+var splitterNode = null;
 var analyserNode = null;
 var analyserL = null, analyserR = null;
 var isPlaying = false;
@@ -21,6 +22,14 @@ var rafId = null;
 var worker = null;
 var essentiaInstance = null;
 var essentiaLoaded = false;
+var essentiaReadyPromise = null;
+
+// Every file selection gets a monotonically increasing task id. Only the
+// newest id is "current"; anything produced by an older task is discarded.
+var taskSeq = 0;
+var currentTaskId = 0;
+var displayTimer = null;
+var decodingTaskId = 0;   // non-zero while a file's decode is in flight
 
 /* ═══════════════════════════════════════════════════════════════════════════
    ESSENTIA.JS LOADING (async, non-blocking)
@@ -50,8 +59,19 @@ async function initEssentia() {
     }
 }
 
-function essentiaAnalyze(buffer) {
+function getEssentiaReadyPromise() {
+    if (!essentiaReadyPromise) essentiaReadyPromise = initEssentia();
+    return essentiaReadyPromise;
+}
+
+function isCurrentTask(taskId) {
+    return taskId === currentTaskId;
+}
+
+function essentiaAnalyze(buffer, taskId) {
     if (!essentiaLoaded || !essentiaInstance) return null;
+    // Cheap bail-out: the user has already moved on to another file.
+    if (taskId !== undefined && !isCurrentTask(taskId)) return null;
     try {
         var n = buffer.length;
         var sr = buffer.sampleRate;
@@ -74,6 +94,9 @@ function essentiaAnalyze(buffer) {
             }
         }
         vector.delete();
+        // The synchronous computation may have taken a while; drop the result
+        // if a newer file was selected meanwhile.
+        if (taskId !== undefined && !isCurrentTask(taskId)) return null;
         return { key: keyResult, bpm: bpmResult };
     } catch (e) {
         console.warn('essentia analysis failed:', e);
@@ -95,7 +118,10 @@ function initDropZone() {
     var fi = document.getElementById('azFileInput');
 
     dz.addEventListener('click', function() { fi.click(); });
-    fi.addEventListener('change', function() { if (fi.files.length) processFile(fi.files[0]); });
+    fi.addEventListener('change', function() {
+        if (fi.files.length) processFile(fi.files[0]);
+        fi.value = '';
+    });
 
     dz.addEventListener('dragover', function(e) { e.preventDefault(); dz.classList.add('drag-over'); });
     dz.addEventListener('dragleave', function() { dz.classList.remove('drag-over'); });
@@ -104,13 +130,51 @@ function initDropZone() {
         if (e.dataTransfer.files.length) processFile(e.dataTransfer.files[0]);
     });
 
+    // While an analysis is running the loading overlay covers the page, so a
+    // drop lands on it rather than on the drop zone. Accept drops at the
+    // window level too, which lets users swap files mid-analysis.
+    window.addEventListener('dragover', function(e) {
+        if (e.dataTransfer) e.preventDefault();
+    });
+    window.addEventListener('drop', function(e) {
+        if (e.defaultPrevented || !e.dataTransfer || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        dz.classList.remove('drag-over');
+        processFile(e.dataTransfer.files[0]);
+    });
+
     document.getElementById('azNewBtn').addEventListener('click', resetUI);
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+   TASK LIFECYCLE
+   ═══════════════════════════════════════════════════════════════════════════ */
+// Give up on whatever analysis is in flight. Any message the old worker still
+// manages to post will be ignored because currentTaskId has moved on.
+function cancelAnalysis() {
+    currentTaskId = taskSeq++;
+    decodingTaskId = 0;
+    if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        try { worker.terminate(); } catch (e) {}
+        worker = null;
+    }
+    if (displayTimer !== null) {
+        clearTimeout(displayTimer);
+        displayTimer = null;
+    }
+}
+
 function resetUI() {
+    cancelAnalysis();
     stopPlayback();
+    clearPlaybackUI();
+
     document.getElementById('azDropZone').classList.remove('az-hidden');
     document.getElementById('azResults').classList.add('az-hidden');
+    hideLoading();
+    document.getElementById('azProgressMsg').textContent = '';
     audioBuffer = null;
     analysisData = null;
 }
@@ -124,6 +188,14 @@ async function processFile(file) {
         alert('File too large (' + sizeMB.toFixed(0) + ' MB). Maximum is 500 MB to avoid browser crashes.');
         return;
     }
+
+    // Supersede any analysis still running for the previously selected file.
+    cancelAnalysis();
+    stopPlayback();
+    clearPlaybackUI();
+    var taskId = currentTaskId;
+    decodingTaskId = taskId;
+
     if (sizeMB > 200) {
         showLoading('Loading large file (' + sizeMB.toFixed(0) + ' MB) — this may take a moment...');
     } else {
@@ -131,30 +203,38 @@ async function processFile(file) {
     }
     try {
         var arrayBuf = await file.arrayBuffer();
+        if (!isCurrentTask(taskId)) return;
         if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        audioBuffer = await audioCtx.decodeAudioData(arrayBuf);
+        var buffer = await audioCtx.decodeAudioData(arrayBuf);
     } catch (e) {
+        if (!isCurrentTask(taskId)) return;
+        decodingTaskId = 0;
         hideLoading();
+        document.getElementById('azProgressMsg').textContent = '';
         alert('Could not decode this file. Make sure it is a valid audio file.');
         return;
     }
+    if (!isCurrentTask(taskId)) return;
+
+    decodingTaskId = 0;
+    audioBuffer = buffer;
 
     // Update file info
     document.getElementById('azFileName').textContent = file.name;
-    document.getElementById('azDuration').textContent = fmtTime(audioBuffer.duration);
-    document.getElementById('azSampleRate').textContent = audioBuffer.sampleRate + ' Hz';
-    document.getElementById('azChannels').textContent = audioBuffer.numberOfChannels === 1 ? 'Mono' : 'Stereo';
-    document.getElementById('azTotalTime').textContent = fmtTime(audioBuffer.duration);
+    document.getElementById('azDuration').textContent = fmtTime(buffer.duration);
+    document.getElementById('azSampleRate').textContent = buffer.sampleRate + ' Hz';
+    document.getElementById('azChannels').textContent = buffer.numberOfChannels === 1 ? 'Mono' : 'Stereo';
+    document.getElementById('azTotalTime').textContent = fmtTime(buffer.duration);
 
     // Run analysis
     showLoading('Analyzing...');
-    runAnalysis(audioBuffer);
+    runAnalysis(buffer, taskId);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    WORKER ANALYSIS
    ═══════════════════════════════════════════════════════════════════════════ */
-function runAnalysis(buffer) {
+function runAnalysis(buffer, taskId) {
     // Prepare channel data
     var channels = [];
     for (var c = 0; c < buffer.numberOfChannels; c++) {
@@ -163,6 +243,7 @@ function runAnalysis(buffer) {
 
     // Create worker from separate file (requires HTTP server, not file://)
     if (worker) worker.terminate();
+    worker = null;
     try {
         worker = new Worker('js/worker.js');
     } catch (e) {
@@ -171,65 +252,121 @@ function runAnalysis(buffer) {
         return;
     }
 
-    worker.onmessage = function(e) {
+    var myWorker = worker;
+
+    function settle() {
+        if (worker === myWorker) {
+            try { myWorker.terminate(); } catch (e) {}
+            worker = null;
+        }
+    }
+
+    myWorker.onmessage = function(e) {
+        // Ignore anything that does not belong to the file currently selected.
+        if (e.data.taskId !== taskId || !isCurrentTask(taskId)) return;
+
         if (e.data.type === 'progress') {
             var msg = document.getElementById('azProgressMsg');
             if (msg) msg.textContent = e.data.msg;
         } else if (e.data.type === 'result') {
-            analysisData = e.data.data;
-
-            // Try essentia.js for better Key/BPM
-            var essentiaResult = essentiaAnalyze(buffer);
-            if (essentiaResult) {
-                if (essentiaResult.key && essentiaResult.key.key) {
-                    analysisData.key = {
-                        key: essentiaResult.key.key,
-                        scale: essentiaResult.key.scale === 'minor' ? 'Minor' : 'Major',
-                        strength: Math.round((essentiaResult.key.strength || 0) * 100)
-                    };
-                }
-                if (essentiaResult.bpm && essentiaResult.bpm.bpm > 0) {
-                    var bpm = essentiaResult.bpm.bpm;
-                    while (bpm < 60) bpm *= 2;
-                    while (bpm > 180) bpm /= 2;
-                    analysisData.bpm = Math.round(bpm * 10) / 10;
-                }
-            }
-
-            // Show results container BEFORE rendering canvases (they need dimensions)
-            document.getElementById('azDropZone').classList.add('az-hidden');
-            document.getElementById('azResults').classList.remove('az-hidden');
-            hideLoading();
-            // Small delay to let layout settle before canvas rendering
-            setTimeout(function() {
-                displayResults(analysisData, buffer);
-            }, 50);
-            worker.terminate();
-            worker = null;
+            settle();
+            finishResult(e.data.data, buffer, taskId);
         } else if (e.data.type === 'error') {
+            settle();
             hideLoading();
+            document.getElementById('azProgressMsg').textContent = '';
             alert('Analysis error: ' + e.data.msg);
-            worker.terminate();
-            worker = null;
         }
     };
 
-    worker.onerror = function(e) {
+    myWorker.onerror = function(e) {
+        if (!isCurrentTask(taskId)) return;
+        settle();
         hideLoading();
+        document.getElementById('azProgressMsg').textContent = '';
         alert('Worker error: ' + (e.message || 'Unknown error'));
-        worker.terminate();
-        worker = null;
     };
 
     // Transfer channel data to worker
     var transferable = channels.map(function(ch) { return ch.buffer; });
-    worker.postMessage({ channels: channels, sampleRate: buffer.sampleRate }, transferable);
+    myWorker.postMessage({
+        type: 'analyze',
+        taskId: taskId,
+        channels: channels,
+        sampleRate: buffer.sampleRate
+    }, transferable);
+}
+
+function applyEssentiaResult(d, essentiaResult) {
+    if (!essentiaResult) return;
+    if (essentiaResult.key && essentiaResult.key.key) {
+        d.key = {
+            key: essentiaResult.key.key,
+            scale: essentiaResult.key.scale === 'minor' ? 'Minor' : 'Major',
+            strength: Math.round((essentiaResult.key.strength || 0) * 100)
+        };
+    }
+    if (essentiaResult.bpm && essentiaResult.bpm.bpm > 0) {
+        var bpm = essentiaResult.bpm.bpm;
+        while (bpm < 60) bpm *= 2;
+        while (bpm > 180) bpm /= 2;
+        d.bpm = Math.round(bpm * 10) / 10;
+    }
+}
+
+// Refresh only the BPM/Key widgets after a late Essentia enhancement.
+function updateKeyBpmUI(d) {
+    if (d !== analysisData) return;
+    document.getElementById('vBpm').textContent = d.bpm > 0 ? fmt(d.bpm, 0) : '—';
+    document.getElementById('sBpm').textContent = d.bpm > 0 ? d.bpm + ' BPM' : 'Could not detect';
+    if (d.key && d.key.key) {
+        document.getElementById('vKey').textContent = d.key.key + ' ' + (d.key.scale === 'Minor' ? 'min' : 'Maj');
+        document.getElementById('sKey').textContent = d.key.strength ? d.key.strength + '% confidence' : '';
+    }
+}
+
+async function finishResult(data, buffer, taskId) {
+    analysisData = data;
+
+    // Essentia.js enhancement (async load + sync compute). Its output belongs
+    // to this task only; if the user switched files meanwhile, it is dropped.
+    if (essentiaLoaded) {
+        var syncResult = essentiaAnalyze(buffer, taskId);
+        if (syncResult && isCurrentTask(taskId)) applyEssentiaResult(data, syncResult);
+    } else {
+        getEssentiaReadyPromise().then(function() {
+            if (!isCurrentTask(taskId) || data !== analysisData) return;
+            var lateResult = essentiaAnalyze(buffer, taskId);
+            if (!lateResult || !isCurrentTask(taskId) || data !== analysisData) return;
+            applyEssentiaResult(data, lateResult);
+            updateKeyBpmUI(data);
+        }).catch(function() {});
+    }
+    if (!isCurrentTask(taskId)) return;
+
+    // Show results container BEFORE rendering canvases (they need dimensions)
+    document.getElementById('azDropZone').classList.add('az-hidden');
+    document.getElementById('azResults').classList.remove('az-hidden');
+    hideLoading();
+    document.getElementById('azProgressMsg').textContent = '';
+    // Small delay to let layout settle before canvas rendering
+    displayTimer = setTimeout(function() {
+        displayTimer = null;
+        if (!isCurrentTask(taskId) || data !== analysisData) return;
+        displayResults(data, buffer);
+    }, 50);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    DISPLAY RESULTS
    ═══════════════════════════════════════════════════════════════════════════ */
 function displayResults(d, buffer) {
+    // A result can land while the old file is still playing (e.g. spacebar
+    // playback started during analysis): silence it and reset the transport.
+    stopPlayback();
+    clearPlaybackUI();
+    analysisData = d;
+
     // LUFS
     var lufsColor = d.lufs > -9 ? 'red' : d.lufs > -14 ? 'yellow' : d.lufs > -23 ? 'green' : 'blue';
     document.getElementById('vLufs').textContent = fmt(d.lufs);
@@ -283,12 +420,6 @@ function displayResults(d, buffer) {
     renderSpectrum(d.spectrum);
     renderGoniometer(d.goniometer);
     buildStreamingTable(d.lufs, d.truePeak);
-
-    // Setup playback
-    pauseOffset = 0;
-    isPlaying = false;
-    document.getElementById('azPlayBtn').textContent = 'Play';
-    document.getElementById('azCurTime').textContent = '0:00';
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -631,13 +762,14 @@ function startPlayback() {
     analyserNode.connect(audioCtx.destination);
 
     if (audioBuffer.numberOfChannels >= 2) {
-        var splitter = audioCtx.createChannelSplitter(2);
+        splitterNode = audioCtx.createChannelSplitter(2);
         analyserL = audioCtx.createAnalyser(); analyserL.fftSize = 1024;
         analyserR = audioCtx.createAnalyser(); analyserR.fftSize = 1024;
-        node.connect(splitter);
-        splitter.connect(analyserL, 0);
-        splitter.connect(analyserR, 1);
+        node.connect(splitterNode);
+        splitterNode.connect(analyserL, 0);
+        splitterNode.connect(analyserR, 1);
     } else {
+        splitterNode = null;
         analyserL = analyserR = null;
     }
 
@@ -652,6 +784,7 @@ function startPlayback() {
         isPlaying = false;
         pauseOffset = 0;
         sourceNode = null;
+        releaseAnalysers();
         document.getElementById('azPlayBtn').textContent = 'Play';
         document.getElementById('azCurTime').textContent = '0:00';
         renderWaveform(0);
@@ -659,6 +792,13 @@ function startPlayback() {
     };
 
     updatePlaybackUI();
+}
+
+function releaseAnalysers() {
+    if (analyserNode) { try { analyserNode.disconnect(); } catch(e) {} analyserNode = null; }
+    if (analyserL) { try { analyserL.disconnect(); } catch(e) {} analyserL = null; }
+    if (analyserR) { try { analyserR.disconnect(); } catch(e) {} analyserR = null; }
+    if (splitterNode) { try { splitterNode.disconnect(); } catch(e) {} splitterNode = null; }
 }
 
 function stopPlayback() {
@@ -669,10 +809,8 @@ function stopPlayback() {
         try { node.stop(); } catch(e) {}
         try { node.disconnect(); } catch(e) {}
     }
-    if (analyserNode) { try { analyserNode.disconnect(); } catch(e) {} analyserNode = null; }
-    if (analyserL) { try { analyserL.disconnect(); } catch(e) {} analyserL = null; }
-    if (analyserR) { try { analyserR.disconnect(); } catch(e) {} analyserR = null; }
-    if (isPlaying) {
+    releaseAnalysers();
+    if (isPlaying && audioCtx) {
         pauseOffset += audioCtx.currentTime - startTime;
     }
     isPlaying = false;
@@ -680,7 +818,18 @@ function stopPlayback() {
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
 }
 
+// Full playback reset: kill loops/nodes and return transport text to a clean
+// idle state. Used when switching files or clearing the UI.
+function clearPlaybackUI() {
+    pauseOffset = 0;
+    isPlaying = false;
+    releaseAnalysers();
+    document.getElementById('azPlayBtn').textContent = 'Play';
+    document.getElementById('azCurTime').textContent = '0:00';
+}
+
 function seekTo(time) {
+    if (!audioBuffer) return;
     var wasPlaying = isPlaying;
     if (isPlaying) stopPlayback();
     pauseOffset = Math.max(0, Math.min(time, audioBuffer.duration - 0.01));
@@ -764,13 +913,30 @@ function handleResize() {
 document.addEventListener('DOMContentLoaded', function() {
     initDropZone();
     initPlayback();
-    initEssentia(); // async, non-blocking
+    getEssentiaReadyPromise(); // async, non-blocking; shared with result handling
 
     var resizeTimer;
     window.addEventListener('resize', function() {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(handleResize, 150);
     });
+
+    // Debug/test handle: lets automated checks read live state.
+    window.__azDebug = {
+        get taskId() { return currentTaskId; },
+        get decodingTaskId() { return decodingTaskId; },
+        get isLoading() { return !document.getElementById('azLoading').classList.contains('az-hidden'); },
+        get isPlaying() { return isPlaying; },
+        get audioBuffer() { return audioBuffer; },
+        get analysisData() { return analysisData; },
+        get worker() { return worker; },
+        get rafId() { return rafId; },
+        get sourceNode() { return sourceNode; },
+        get pauseOffset() { return pauseOffset; },
+        processFile: processFile,
+        resetUI: resetUI,
+        renderWaveform: renderWaveform
+    };
 });
 
 })();

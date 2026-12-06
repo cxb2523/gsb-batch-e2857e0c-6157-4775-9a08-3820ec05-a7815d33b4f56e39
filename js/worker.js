@@ -395,39 +395,47 @@ function detectKeyFallback(channels, fs) {
 }
 
 // ── Worker message handler ───────────────────────────────────────────────
+// Every message the worker posts carries the task id it was started with, so
+// the main thread can discard results/progress belonging to abandoned files.
 self.onmessage = function(e) {
+    var taskId = e.data.taskId;
     var channels = e.data.channels;
     var fs = e.data.sampleRate;
 
+    function post(payload) {
+        payload.taskId = taskId;
+        self.postMessage(payload);
+    }
+
     try {
-        self.postMessage({ type: 'progress', msg: 'Computing loudness (EBU R128)...' });
+        post({ type: 'progress', msg: 'Computing loudness (EBU R128)...' });
         var lufs = computeLUFS(channels, fs);
 
-        self.postMessage({ type: 'progress', msg: 'Measuring True Peak...' });
+        post({ type: 'progress', msg: 'Measuring True Peak...' });
         var tp = computeTruePeak(channels);
 
-        self.postMessage({ type: 'progress', msg: 'Analyzing levels...' });
+        post({ type: 'progress', msg: 'Analyzing levels...' });
         var levels = computeLevels(channels);
 
-        self.postMessage({ type: 'progress', msg: 'Analyzing stereo field...' });
+        post({ type: 'progress', msg: 'Analyzing stereo field...' });
         var stereo = computeStereo(channels);
 
-        self.postMessage({ type: 'progress', msg: 'Computing frequency spectrum...' });
+        post({ type: 'progress', msg: 'Computing frequency spectrum...' });
         var spectrum = computeSpectrum(channels, fs, 256);
 
-        self.postMessage({ type: 'progress', msg: 'Preparing waveform...' });
+        post({ type: 'progress', msg: 'Preparing waveform...' });
         var waveform = computeWaveform(channels, 1200);
 
-        self.postMessage({ type: 'progress', msg: 'Computing stereo field data...' });
+        post({ type: 'progress', msg: 'Computing stereo field data...' });
         var goniometer = computeGoniometer(channels, 8000);
 
-        self.postMessage({ type: 'progress', msg: 'Detecting BPM...' });
+        post({ type: 'progress', msg: 'Detecting BPM...' });
         var bpm = detectBPMFallback(channels, fs);
 
-        self.postMessage({ type: 'progress', msg: 'Detecting key...' });
+        post({ type: 'progress', msg: 'Detecting key...' });
         var key = detectKeyFallback(channels, fs);
 
-        self.postMessage({
+        post({
             type: 'result',
             data: {
                 lufs: lufs.integrated, stLufs: lufs.stMax, momLufs: lufs.momentaryMax, lra: lufs.lra,
@@ -438,6 +446,6 @@ self.onmessage = function(e) {
             }
         });
     } catch (err) {
-        self.postMessage({ type: 'error', msg: err.message || String(err) });
+        post({ type: 'error', msg: err.message || String(err) });
     }
 };
