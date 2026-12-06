@@ -124,9 +124,18 @@ class LoudnessProcessor extends AudioWorkletProcessor {
     this.blockSize = Math.max(1, Math.round(sampleRate * BLOCK_SECONDS));
     this.hopSize = Math.max(1, Math.round(sampleRate * HOP_SECONDS));
     this.coefficients = makeKWeightingCoefficients(sampleRate);
+    // 上下文纪元：主线程每次切换视频 / 直播 / 换源都会 +1，并通过 reset/bind
+    // 消息把新纪元带给这里。每条 loudness 消息都带上当前纪元，主线程据此丢弃
+    // 旧上下文迟到的测量。reset() 只清测量历史，不改动纪元。
+    this.contextEpoch = 0;
     this.port.onmessage = (event) => {
-      if (event.data && event.data.type === 'reset') {
+      const data = event && event.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'reset') {
         this.reset();
+        if (Number.isInteger(data.epoch)) this.contextEpoch = data.epoch;
+      } else if (data.type === 'bind' && Number.isInteger(data.epoch)) {
+        this.contextEpoch = data.epoch;
       }
     };
     this.reset();
@@ -177,6 +186,7 @@ class LoudnessProcessor extends AudioWorkletProcessor {
 
     this.port.postMessage({
       type: 'loudness',
+      epoch: this.contextEpoch,
       momentary,
       shortTerm,
       recent: recentGated,

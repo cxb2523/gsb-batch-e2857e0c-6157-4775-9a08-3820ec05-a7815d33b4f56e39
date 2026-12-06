@@ -78,6 +78,13 @@
     enabled: true,
     key: null,
     contextInfo: null,
+    // 上下文纪元：每发生一次 key 变化或同一 video 元素换源就 +1。
+    // 所有 worklet / 兼容模式消息与缓存套用都带这个标记，
+    // 纪元不一致的迟到结果一律丢弃，保证“当前播放上下文”是唯一可信来源。
+    contextEpoch: 0,
+    switchReason: '',
+    staleMessagesDropped: 0,
+    lastStableLufs: null,
     cache: {},
     lastCacheBlocks: 0,
     lastCacheWriteAt: 0,
@@ -859,6 +866,10 @@
     } else if (state.unsupportedReason && !state.fallbackMode) {
       status = state.unsupportedReason;
       tone = 'error';
+    } else if (state.attaching) {
+      // 切换后新的音频图 / worklet 尚未接好：明确显示测量中，绝不能显示“已均衡”。
+      status = '测量中 · 正在接入播放器…';
+      tone = 'warn';
     } else if (blocks >= 25 && measured != null) {
       status = `已均衡 · 参考 ${measured.toFixed(1)} LUFS`;
       tone = 'active';
@@ -866,7 +877,10 @@
       status = `测量中 · ${(0.4 + blocks * 0.1).toFixed(1)} 秒`;
       tone = 'warn';
     } else {
-      status = '准备测量…';
+      // 上下文刚切换、旧读数已清空、新消息还没到：保持“测量中”，
+      // 面板 LUFS 读数由上方逻辑渲染为 "--"。
+      status = '测量中 · 正在采集…';
+      tone = 'warn';
     }
     setStatus(status, tone);
     state.els.mini.dataset.tone = tone;
@@ -1386,9 +1400,13 @@
     }
   }
 
-  async function writeCache(lufs) {
+  async function writeCache(lufs, epoch = state.contextEpoch) {
     const info = state.contextInfo;
-    if (!info || !Number.isFinite(lufs)) return;
+    // 直播上下文（l: 键）不读也不写房间缓存；视频上下文才按 v:/u: 键写入。
+    if (!info || info.live) return;
+    // 测量来自旧上下文（纪元已推进 / key 已变化）时，绝不能写进新视频缓存。
+    if (epoch !== state.contextEpoch || state.key !== info.key) return;
+    if (!Number.isFinite(lufs)) return;
     const now = Date.now();
     const value = {
       lufs: Math.round(lufs * 10) / 10,
@@ -1406,9 +1424,11 @@
 
   function flushCacheSoon(lufs) {
     if (!Number.isFinite(lufs)) return;
+    // 捕获这条测量所属的纪元；8 秒节流窗口内若发生切换，writeCache 会自我丢弃。
+    const epoch = state.contextEpoch;
     const now = Date.now();
     if (now - state.lastCacheWriteAt < 8000) return;
-    writeCache(lufs).catch(() => {});
+    writeCache(lufs, epoch).catch(() => {});
   }
 
   // ---------------------------------------------------------------------------
@@ -1576,10 +1596,16 @@
       }, 250);
       updateUI(true);
     });
-    video.addEventListener('loadedmetadata', () => {
-      state.currentSrc = video.currentSrc;
-      updateUI(true);
-    });
+    // 同一 <video> 换源（currentSrc 变化，例如 B 站播放器内切集 / 清晰度切换）
+    // 必须和 URL key 变化走同一条失效链路：纪元 +1、清空读数与缓存套用、
+    // reset worklet，再按新源重新测量 / 套用历史值。
+    const onSourceChanged = () => {
+      const nextSrc = video.currentSrc || video.src || '';
+      if (!nextSrc || nextSrc === state.currentSrc) return;
+      handleVideoSourceChanged(video, nextSrc);
+    };
+    video.addEventListener('loadedmetadata', onSourceChanged);
+    video.addEventListener('srcchange', onSourceChanged);
   }
 
   // ---------------------------------------------------------------------------
@@ -1726,6 +1752,7 @@
     }
     state.attachedVideo = null;
     state.meterData = null;
+    state.appliedDb = 0;
     state.fallbackBuffer = null;
     state.fallbackBlocks = 0;
     state.fallbackLufs = null;
@@ -1780,6 +1807,8 @@
       if (state.fallbackLufs != null) {
         handleMeter({
           type: 'loudness',
+          // 兼容模式消息同样带上当前上下文纪元，切换后旧定时器的迟到结果会被丢弃。
+          epoch: state.contextEpoch,
           integrated: state.fallbackLufs,
           shortTerm: state.fallbackLufs,
           recent: state.fallbackLufs,
@@ -1792,7 +1821,7 @@
     return true;
   }
 
-  async function setupMeter(source) {
+  async function setupMeter(source, epoch = state.contextEpoch) {
     try {
       await loadWorklet(state.ctx);
       const node = new AudioWorkletNode(state.ctx, 'bvb-loudness', {
@@ -1804,6 +1833,9 @@
         channelInterpretation: 'speakers',
       });
       node.port.onmessage = (event) => handleMeter(event.data);
+      // 立刻把本次 attach 所属纪元写给 worklet：它发出的每条消息都会带该纪元，
+      // 即使 attach 收尾前就有报告，也能被主线程的纪元守卫正确识别。
+      try { node.port.postMessage({ type: 'reset', epoch }); } catch {}
       source.connect(node);
 
       const silent = state.ctx.createGain();
@@ -1828,13 +1860,30 @@
     }
   }
 
-  async function attach(video) {
-    if (!video || state.attaching) return;
+  // attach 串行队列：首次加载 worklet 可能跨越多个 500 ms tick，
+  // 重叠的 tick / play / 手势触发必须排队，避免两个 attach 交叉安装音频图。
+  let attachQueue = Promise.resolve();
+
+  function attach(video) {
+    if (!video) return Promise.resolve();
+    const run = attachQueue.then(() => attachLocked(video));
+    // 单次 attach 失败不应打断后续队列。
+    attachQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function attachLocked(video) {
     if (!state.ctx || state.ctx.state !== 'running') {
       state.video = video;
       return;
     }
     if (state.source && state.gain && state.attachedVideo === video) return;
+
+    // 本次 attach 所服务的上下文身份。await（加载 worklet）期间若发生切换，
+    // 下面会用这组标记识别“过期 attach”并自我拆除，绝不把旧图的测量/缓存
+    // 收尾到新上下文上。
+    const epoch = state.contextEpoch;
+    const key = state.key;
 
     state.attaching = true;
     try {
@@ -1865,7 +1914,21 @@
       state.limiter.connect(state.ctx.destination);
       state.attachedVideo = video;
 
-      const meterOk = await setupMeter(source);
+      // attach 尚未完成（worklet 模块可能还在加载）时立刻把面板切到
+      // “测量中 · 正在接入播放器”，避免继续显示上一上下文的“已均衡”。
+      updateUI(true);
+
+      const meterOk = await setupMeter(source, epoch);
+
+      // await 期间上下文已切换（连续切 BV、视频转直播、同元素换源或换了视频
+      // 元素）：本次 attach 属于旧上下文。拆掉刚建的旧图并放弃收尾；
+      // 队列里排在后面的新 attach / 下一次 tick 会按新上下文重新接管。
+      if (state.contextEpoch !== epoch || state.key !== key || state.video !== video) {
+        detachAudio();
+        updateUI(true);
+        return;
+      }
+
       if (!meterOk) {
         // 至少让声音按原样播放
         state.unsupportedReason = '无法测量此视频的音频';
@@ -1875,19 +1938,10 @@
       }
 
       state.lastCacheBlocks = 0;
-      state.usingCache = '';
-      state.cachedLufs = null;
-      const cached = lookupCache();
-      if (cached) {
-        state.cachedLufs = cached.lufs;
-        state.usingCache = cached.key.startsWith('u:') ? 'up' : 'video';
-        if (state.enabled) applyGain(gainFor(cached.lufs), true);
-      } else if (state.enabled) {
-        applyGain(0, true);
-      } else {
-        applyGain(0, true);
-      }
-      resetMeter(true);
+      // 以当前纪元套用新上下文的历史缓存（直播无 v:/u: 键，返回 null）。
+      const cached = primeCacheForContext(epoch);
+      if (!state.enabled || !cached) applyGain(0, true);
+      resetMeter(true, epoch);
       state.status = 'measuring';
       updateUI(true);
     } finally {
@@ -1902,6 +1956,16 @@
   function handleMeter(message) {
     if (!message || message.type !== 'loudness') return;
     if (!Number.isFinite(message.blocks)) return;
+
+    // 上下文纪元守卫（核心竞态防线）：
+    // 切换后旧上下文迟到的 worklet / 兼容模式消息带着旧纪元，必须在此丢弃，
+    // 不得更新面板读数、不得触发增益、不得写入缓存。
+    const messageEpoch = Number.isInteger(message.epoch) ? message.epoch : state.contextEpoch;
+    if (messageEpoch !== state.contextEpoch) {
+      state.staleMessagesDropped += 1;
+      return;
+    }
+
     state.meterData = message;
 
     if (message.blocks >= 25 && Number.isFinite(message.integrated)) {
@@ -1987,7 +2051,7 @@
     }
   }
 
-  function resetMeter(sendToWorklet) {
+  function resetMeter(sendToWorklet, epoch = state.contextEpoch) {
     state.meterData = null;
     state.lastStableLufs = null;
     state.lastCacheBlocks = 0;
@@ -1996,7 +2060,7 @@
       state.fallbackLufs = null;
     }
     if (sendToWorklet && state.meterPort) {
-      try { state.meterPort.postMessage({ type: 'reset' }); } catch {}
+      try { state.meterPort.postMessage({ type: 'reset', epoch }); } catch {}
     }
   }
 
@@ -2004,24 +2068,102 @@
   // 导航与生命周期
   // ---------------------------------------------------------------------------
 
-  async function onNewContext(info) {
+  /**
+   * 上下文失效的唯一入口。URL key 变化（连续切 BV、视频转直播）与同一 video
+   * 元素换源都必须经过这里：
+   *   1. 纪元 +1 —— 旧上下文迟到的 worklet 消息 / 缓存结果由此被识别并丢弃；
+   *   2. 立即清空 meterData、lastStableLufs、lastCacheBlocks、usingCache 及
+   *      cachedLufs / 兼容测量状态，面板读数回到 "--"；
+   *   3. 旧增益立刻回到中性 0 dB，不得继续保留上一个视频的校正；
+   *   4. 给仍存活的 meter 发 reset（携带新纪元），worklet 清空测量历史并换标。
+   * 返回新的纪元值，供随后的缓存套用 / attach 做身份核对。
+   */
+  function invalidateContext(info, reason) {
+    state.contextEpoch += 1;
+    const epoch = state.contextEpoch;
     state.contextInfo = info;
     state.key = info.key;
+    state.switchReason = reason || 'key';
+
+    // 立即清空全部旧测量与旧缓存套用状态（验收要求的四项 + 关联状态）。
+    state.meterData = null;
+    state.lastStableLufs = null;
+    state.lastCacheBlocks = 0;
     state.usingCache = '';
     state.cachedLufs = null;
-    state.lastCacheBlocks = 0;
-    resetMeter(true);
+    state.lastCacheWriteAt = 0;
+    state.fallbackBlocks = 0;
+    state.fallbackLufs = null;
+    state.volumeChanging = false;
+    if (state.volumeTimer) {
+      clearTimeout(state.volumeTimer);
+      state.volumeTimer = null;
+    }
+
+    // 旧增益先失效：音频图还在就立刻拉回 0 dB；图已拆则只重置账面值。
+    if (state.gain && state.ctx) {
+      applyGain(0, true);
+    } else {
+      state.appliedDb = 0;
+    }
+
+    // 复位仍存活的 meter，并把它的消息纪元切到新上下文。
+    resetMeter(true, epoch);
+
     resetAutoMinimize();
     applyPanelState();
+    updateUI(true);
+    return epoch;
+  }
+
+  /**
+   * 按当前上下文的键套用历史缓存。
+   *   - 直播（info.live，key 为 l: 形式）没有 v:/u: 键，永远不读缓存；
+   *   - 视频上下文按 v:<BV> 优先、u:<mid> 兜底；
+   *   - 用纪元 + key 双重核对，调用期间若再次切换，结果一律作废。
+   */
+  function primeCacheForContext(epoch = state.contextEpoch) {
+    const info = state.contextInfo;
+    if (!info || info.live) {
+      state.usingCache = '';
+      state.cachedLufs = null;
+      return null;
+    }
+    if (epoch !== state.contextEpoch || state.key !== info.key) return null;
 
     const cached = lookupCache(info);
-    if (cached) {
-      state.cachedLufs = cached.lufs;
-      state.usingCache = cached.key.startsWith('u:') ? 'up' : 'video';
-      if (state.enabled && state.gain) applyGain(gainFor(cached.lufs), true);
-    } else if (state.gain && state.enabled) {
-      applyGain(0, true);
+    if (!cached) {
+      state.usingCache = '';
+      state.cachedLufs = null;
+      return null;
     }
+    state.cachedLufs = cached.lufs;
+    state.usingCache = cached.key.startsWith('u:') ? 'up' : 'video';
+    if (state.enabled && state.gain) applyGain(gainFor(cached.lufs), true);
+    return cached;
+  }
+
+  async function onNewContext(info) {
+    const epoch = invalidateContext(info, 'key');
+    // 先记录新上下文的历史缓存标记（直播会清空）；音频图已存在时立即套用增益，
+    // 图尚未建立时由 attach 收尾用同一纪元再套用一次。
+    primeCacheForContext(epoch);
+    updateUI(true);
+  }
+
+  /**
+   * 同一 <video> 元素 currentSrc 变化（换源 / 切集 / 清晰度切换）：
+   * 与 key 变化完全相同的失效流程，并确保音频链路按新源重新就绪。
+   */
+  function handleVideoSourceChanged(video, nextSrc) {
+    const info = readContext();
+    // invalidateContext 已写入 state.contextInfo / state.key 并完成清空与纪元 +1。
+    const epoch = invalidateContext(info, 'src');
+    state.currentSrc = nextSrc;
+    primeCacheForContext(epoch);
+    // 图已绑定同一元素时 attach 会直接复用；若旧 attach 正在飞，
+    // 队列会在其过期自拆后为新源重新建立链路。
+    if (state.ctx && state.ctx.state === 'running') attach(video);
     updateUI(true);
   }
 
@@ -2055,24 +2197,20 @@
     bindVideo(video);
     if (video !== state.video) {
       state.video = video;
-      state.currentSrc = video.currentSrc;
+      state.currentSrc = video.currentSrc || '';
       resetAutoMinimize();
       applyPanelState();
     }
+
+    // 同一元素换源的兜底检测：bindVideo 的事件监听通常会先处理，
+    // 这里再按 currentSrc 基线核对一次，覆盖事件遗漏 / 时序竞争。
+    const currentSrc = video.currentSrc || '';
+    if (currentSrc && state.currentSrc && currentSrc !== state.currentSrc) {
+      handleVideoSourceChanged(video, currentSrc);
+    }
+
     if (state.ctx && state.ctx.state === 'running' && state.attachedVideo !== video) {
       await attach(video);
-    } else if (video.currentSrc && state.currentSrc && video.currentSrc !== state.currentSrc) {
-      state.currentSrc = video.currentSrc;
-      resetMeter(true);
-      resetAutoMinimize();
-      applyPanelState();
-      state.lastCacheBlocks = 0;
-      const cached = lookupCache();
-      if (cached && state.enabled) {
-        state.cachedLufs = cached.lufs;
-        state.usingCache = cached.key.startsWith('u:') ? 'up' : 'video';
-        applyGain(gainFor(cached.lufs), true);
-      }
     }
     updateUI();
   }
@@ -2084,7 +2222,9 @@
       const ok = await ensureContext();
       if (ok) {
         if (state.video && state.attachedVideo !== state.video) {
-          await attach(state.video);
+          await attach(state.video).catch((error) => {
+            console.warn(LOG_PREFIX, '接入播放器失败', error);
+          });
         }
       }
       updateUI(true);
@@ -2149,13 +2289,26 @@
       enabled: state.enabled,
       meterData: state.meterData,
       usingCache: state.usingCache,
+      cachedLufs: state.cachedLufs,
       statusText: state.els ? state.els.status.textContent : '',
+      lufsText: state.els ? state.els.lufsValue.textContent : '',
+      gainText: state.els ? state.els.gain.textContent : '',
       footText: state.els ? state.els.foot.textContent : '',
       workletMode: state.workletMode,
       fallbackMode: state.fallbackMode,
       extApi: extApi ? extApi.name : 'page',
       unsupportedReason: state.unsupportedReason,
       live: Boolean(state.contextInfo && state.contextInfo.live),
+      key: state.key,
+      epoch: state.contextEpoch,
+      switchReason: state.switchReason,
+      currentSrcBaseline: state.currentSrc,
+      lastStableLufs: state.lastStableLufs,
+      staleMessagesDropped: state.staleMessagesDropped,
+      attaching: state.attaching,
+      lastCacheBlocks: state.lastCacheBlocks,
+      cacheKeys: Object.keys(state.cache),
+      cache: state.cache,
       panel: state.els
         ? {
           collapsed: state.panel.dataset.collapsed,
@@ -2176,6 +2329,22 @@
     window.__bvbForceAttach = () => {
       if (state.video) return attach(state.video);
       return null;
+    };
+    // 测试专用：立即跑一次 tick（不必等 500 ms 轮询），驱动 readContext/切换链路。
+    window.__bvbTick = () => tick();
+    // 测试专用：直接注入一条“到达主线程的 meter 消息”，走与真实 worklet
+    // port.onmessage 完全相同的 handleMeter 纪元守卫，用于构造旧上下文迟到消息。
+    window.__bvbInjectMeter = (message) => handleMeter(message);
+    // 测试专用：模拟一次异步缓存查询返回后套用（可传旧纪元，验证过期结果被丢弃）。
+    window.__bvbPrimeCache = (epoch) => primeCacheForContext(epoch);
+    // 测试专用：模拟用户手势，启动 AudioContext 并接入当前 video。
+    window.__bvbGesture = () => onGesture();
+    // 测试专用：停止轮询定时器，避免 Node vm 测试进程挂住。
+    window.__bvbStop = () => {
+      if (state.tickTimer) {
+        clearInterval(state.tickTimer);
+        state.tickTimer = null;
+      }
     };
   }
 

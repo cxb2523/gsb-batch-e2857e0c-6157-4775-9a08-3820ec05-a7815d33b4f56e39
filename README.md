@@ -209,14 +209,20 @@ bilibili-volume-balancer/
 │   ├── content.js             # 播放器接管、增益控制、面板、缓存
 │   └── loudness-worklet.js    # EBU R128 响度测量（音频线程）
 ├── test/
-│   ├── loudness.test.mjs      # 算法单元测试
+│   ├── loudness.test.mjs      # 响度算法 + worklet 纪元/reset 语义单元测试
+│   ├── context-switch.test.mjs # 上下文切换链路竞态测试（vm + mock DOM/WebAudio）
+│   ├── helpers/
+│   │   └── content-harness.mjs # 加载真实 content.js 的 Node vm 夹具
 │   └── e2e/
 │       ├── harness.html       # Chromium 测试页（页面内注入 content.js）
+│       ├── context-harness.html # 上下文切换专项页（BV 连续切换 / 视频转直播）
 │       ├── iframe-harness.html # 同源 iframe 测试页（模拟直播播放器）
 │       ├── iframe-frame.html  # iframe 里的 <video>
 │       ├── firefox-harness.html # Firefox 测试页（由真实扩展注入）
 │       ├── level-test.webm    # 前 10 秒安静、后 20 秒大声的测试视频
+│       ├── make-tones.mjs     # 生成上下文 E2E 用的本地 WAV 正弦音（无需 ffmpeg）
 │       ├── run.mjs            # 启动 Edge/Chrome 并读取实际增益
+│       ├── run-context.mjs    # 上下文切换专项 E2E（纪元隔离 / 缓存隔离 / 竞态）
 │       └── run-firefox.mjs    # 用 web-ext 在真实 Firefox 里临时加载扩展
 ├── icons/
 ├── tools/
@@ -231,11 +237,19 @@ bilibili-volume-balancer/
 
 发布步骤见 [docs/publishing.md](docs/publishing.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-跑算法测试（只依赖 Node 22+，不需要安装依赖）：
+跑全部 Node 测试（只依赖 Node 22+，不需要安装依赖 / 浏览器 / 网络）：
 
 ```bash
-node --test --experimental-test-isolation=none test/loudness.test.mjs
+npm test
+# 等价于：
+node --test --experimental-test-isolation=none \
+  test/loudness.test.mjs test/context-switch.test.mjs
 ```
+
+其中 `context-switch.test.mjs` 在 vm 里加载真实的 `src/content.js`，用 mock DOM/Web Audio
+确定性地覆盖：连续两个 BV 切换后读数与增益只反映新视频、旧纪元迟到消息 / 旧缓存查询
+结果被丢弃、视频转直播不读写 `l:` 房间缓存、同一 video 元素换源走同一失效流程、
+attach 未完成时面板显示“测量中”、attach 飞行中切换时旧链路过期自拆。
 
 打发布包（`dist/` 已被 gitignore）：
 
@@ -253,6 +267,10 @@ node test/e2e/run.mjs
 
 # 同源 iframe：模拟直播播放器在 iframe 里的情况
 node test/e2e/run.mjs iframe-harness.html
+
+# 上下文切换专项：连续 BV 切换 / 视频转直播 / 旧纪元消息竞态（本地 WAV 样例）
+npm run test:e2e:context
+# 可用 BVB_CONTEXT_PORT / BVB_CONTEXT_DEBUG_PORT 改端口，EDGE_PATH / CHROME_PATH 指定浏览器
 
 # Firefox：需要本机有 Firefox，并且先 npm install（会装 web-ext）
 npm install

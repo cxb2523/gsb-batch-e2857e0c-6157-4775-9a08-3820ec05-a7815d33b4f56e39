@@ -27,9 +27,12 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test --experimental-test-isolation=none test/loudness.test.mjs",
+    "test": "node --test --experimental-test-isolation=none test/loudness.test.mjs test/context-switch.test.mjs",
+    "test:worklet": "node --test --experimental-test-isolation=none test/loudness.test.mjs",
+    "test:context": "node --test --experimental-test-isolation=none test/context-switch.test.mjs",
     "test:e2e": "node test/e2e/run.mjs",
     "test:e2e:iframe": "node test/e2e/run.mjs iframe-harness.html",
+    "test:e2e:context": "node test/e2e/run-context.mjs",
     "test:e2e:firefox": "node test/e2e/run-firefox.mjs",
     "pack": "node tools/pack.mjs",
     "check": "node --check src/content.js && node --check src/loudness-worklet.js"

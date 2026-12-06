@@ -9,6 +9,8 @@ dist/
 test/e2e/.edge-profile/
 test/e2e/.firefox-ext/
 test/e2e/.firefox-e2e.log
+test/e2e/.context-tmp/
+test/e2e/.context-profile/
 .edge-profile/
 coverage/
 

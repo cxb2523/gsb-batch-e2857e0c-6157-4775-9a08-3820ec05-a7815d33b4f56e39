@@ -143,3 +143,38 @@ test('reset clears the measurement history', () => {
   const message = lastMessage(harness.messages);
   assert.ok(Math.abs(message.integrated - -40) < 0.3, `integrated=${message.integrated}`);
 });
+
+test('reports carry the context epoch stamped by reset/bind', () => {
+  const processor = harness.create();
+  // 新建处理器默认纪元为 0，报告里必须带 epoch 字段供主线程核对。
+  feedSine(processor, 1, 0.1);
+  const first = lastMessage(harness.messages);
+  assert.equal(first.epoch, 0);
+
+  // 主线程切换上下文后发来带纪元的 reset：清历史并换标。
+  processor.port.onmessage({ data: { type: 'reset', epoch: 7 } });
+  assert.equal(processor.contextEpoch, 7);
+  feedSine(processor, 2, 0.01);
+  const afterReset = lastMessage(harness.messages);
+  assert.equal(afterReset.epoch, 7);
+  // reset 确实清空了旧块：2 秒 -40 dBFS 正弦应测到约 -40，而不是混入旧的 -20。
+  assert.ok(Math.abs(afterReset.integrated - -40) < 0.4, `integrated=${afterReset.integrated}`);
+
+  // bind 消息也可以单独切换纪元（不清历史）。
+  processor.port.onmessage({ data: { type: 'bind', epoch: 8 } });
+  assert.equal(processor.contextEpoch, 8);
+  feedSine(processor, 1, 0.1);
+  assert.equal(lastMessage(harness.messages).epoch, 8);
+});
+
+test('reset without epoch preserves the current context marker', () => {
+  const processor = harness.create();
+  processor.port.onmessage({ data: { type: 'reset', epoch: 3 } });
+  processor.reset(); // 直接调用 reset()（例如测试/内部复位）不应改掉纪元
+  feedSine(processor, 2, 0.1);
+  assert.equal(lastMessage(harness.messages).epoch, 3);
+
+  // 不带 epoch 的 reset 消息同样保留纪元。
+  processor.port.onmessage({ data: { type: 'reset' } });
+  assert.equal(processor.contextEpoch, 3);
+});

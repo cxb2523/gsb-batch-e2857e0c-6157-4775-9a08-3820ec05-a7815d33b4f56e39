@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>BVB 上下文切换 E2E harness</title>
+  <style>
+    html, body { margin: 0; background: #0d0e13; color: #ddd; font-family: sans-serif; }
+    video { display: block; width: 640px; height: 360px; margin: 24px auto; background: #000; }
+    #state { max-width: 720px; margin: 0 auto 24px; font-size: 13px; line-height: 1.6; color: #9ba1af; }
+    code { color: #8fe0b7; }
+  </style>
+</head>
+<body>
+  <!--
+    上下文切换专项 E2E：
+    - 纯本地样例（.context-tmp/tone-quiet.wav / tone-loud.wav，由 run-context.mjs 生成）；
+    - 不依赖真实 B 站网络：用 history.pushState 把 location 改成 /video/BV... 与 /live/...；
+    - 在 content.js 加载前预置 loudnessCache（含两个 BV 键和一个 l: 直播诱饵键），
+      用来确定性地验证“新上下文套用自己的历史值、直播绝不读 l: 缓存”。
+  -->
+  <video id="video" width="640" height="360" playsinline></video>
+  <div id="state">
+    场景由 <code>test/e2e/run-context.mjs</code> 通过 CDP 驱动；页面暴露
+    <code>window.__bvbScenario</code>。
+  </div>
+
+  <script>
+    window.__BVB_TEST__ = true;
+    // 页面会用 pushState 把 URL 改成 /video/... 与 /live/...，
+    // 因此 worklet 与音频样例一律用根绝对路径，避免相对 URL 按假路径解析。
+    window.__BVB_WORKLET_URL__ = '/src/loudness-worklet.js';
+
+    // 预置缓存：BV1 偏轻（-26 → 期望 +10 dB），BV2 偏响（-14 → 期望 -2 dB），
+    // l:777000777 是“直播房间缓存诱饵”，任何正确实现都不应读取/覆盖它。
+    window.__BVB_SEED_CACHE__ = {
+      'v:BV1CTX0001': { lufs: -26, ts: Date.now(), title: 'BV1 安静', up: 'UP1' },
+      'v:BV2CTX0002': { lufs: -14, ts: Date.now(), title: 'BV2 响亮', up: 'UP2' },
+      'l:777000777': { lufs: -18, ts: Date.now(), title: '直播缓存诱饵', up: 'ROOM' },
+    };
+    localStorage.setItem('bvb:loudnessCache', JSON.stringify(window.__BVB_SEED_CACHE__));
+  </script>
+
+  <script src="../../src/content.js"></script>
+
+  <script>
+    const video = document.getElementById('video');
+
+    // 媒体事件诊断：runner 超时时可读取，定位本地样例是否真正解码/播放。
+    const diag = { events: [], error: null };
+    ['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough',
+      'play', 'playing', 'pause', 'ended', 'error', 'stalled', 'suspend', 'waiting']
+      .forEach((type) => video.addEventListener(type, () => {
+        diag.events.push(`${type}@${Number(video.currentTime || 0).toFixed(2)}`);
+        if (type === 'error') {
+          diag.error = video.error ? { code: video.error.code, message: video.error.message } : 'error-no-detail';
+        }
+      }));
+    window.__bvbDiag = () => ({
+      ...diag,
+      readyState: video.readyState,
+      networkState: video.networkState,
+      currentTime: video.currentTime,
+      paused: video.paused,
+      ended: video.ended,
+      muted: video.muted,
+      volume: video.volume,
+      currentSrc: video.currentSrc,
+      videoError: video.error && { code: video.error.code, message: video.error.message },
+    });
+
+    function fireGesture() {
+      document.body.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        pointerType: 'mouse',
+      }));
+    }
+
+    async function loadTone(src) {
+      video.src = src;
+      video.load();
+      try {
+        await video.play();
+      } catch (error) {
+        // headless 自动播放策略由启动参数放开；失败也继续，CDP 侧会读状态。
+        console.warn('play failed', error);
+      }
+    }
+
+    window.__bvbScenario = {
+      async goBV1() {
+        history.pushState({}, '', '/video/BV1CTX0001');
+        await loadTone('/test/e2e/.context-tmp/tone-quiet.wav');
+        fireGesture();
+        await window.__bvbTick();
+        return window.__bvbDebug();
+      },
+      async goBV2() {
+        history.pushState({}, '', '/video/BV2CTX0002');
+        await loadTone('/test/e2e/.context-tmp/tone-loud.wav');
+        await window.__bvbTick();
+        return window.__bvbDebug();
+      },
+      async goLive() {
+        history.pushState({}, '', '/live/777000777');
+        await loadTone('/test/e2e/.context-tmp/tone-loud.wav');
+        await window.__bvbTick();
+        return window.__bvbDebug();
+      },
+      // 构造旧上下文迟到消息：epoch 用切换前抓到的旧纪元。
+      staleFrom(epoch, lufs = -30) {
+        window.__bvbInjectMeter({
+          type: 'loudness',
+          epoch,
+          blocks: 120,
+          integrated: lufs,
+          shortTerm: lufs,
+          recent: lufs,
+          momentary: lufs,
+          peak: 0.5,
+        });
+        return window.__bvbDebug();
+      },
+      debug() {
+        return window.__bvbDebug();
+      },
+      cache() {
+        try {
+          return JSON.parse(localStorage.getItem('bvb:loudnessCache') || '{}');
+        } catch {
+          return null;
+        }
+      },
+    };
+
+    // 兜底：即使 runner 不派发手势，页面加载后也模拟一次。
+    setTimeout(fireGesture, 800);
+  </script>
+</body>
+</html>
