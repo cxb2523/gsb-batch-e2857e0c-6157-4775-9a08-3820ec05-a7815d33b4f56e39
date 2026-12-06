@@ -6,6 +6,15 @@ All notable changes to Umbra EQ are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Clean output when the last captured tab stops:** the shared lookahead limiter is now reset
+  (delay buffer, sliding-max detector and gain-reduction envelope) whenever the capture set empties,
+  and the context suspends only after the worklet confirms the reset. A stop followed by a quick
+  restart therefore never replays the previous tab's lookahead tail or inherits its ducking. Stopping
+  one of several captured tabs still leaves the shared limiter untouched, and the stopped tab's
+  spectrum analyser is disconnected from `postGain` and freed immediately instead of lingering.
+
 ## [2.5.0] — 2026-11-08
 
 Prepared release candidate. Chrome Web Store publication is tracked separately in

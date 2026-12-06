@@ -41,6 +41,16 @@ let outputLimiter = null;
 let outputAnalyzers = [];
 let outputTimeBuf = null;
 let engineFailure = '';
+
+// Idle output hand-off. When the LAST captured tab stops, the shared limiter must be returned to
+// its initial state (delay ring, sliding-max detector, gain envelope) before the context suspends,
+// or the next capture replays the last few milliseconds of the old tab or inherits its reduction.
+// Resets are numbered so the worklet can ignore a stale one that lands after a new round started.
+let limiterResetSeq = 0; // last reset message posted
+let limiterResetApplied = 0; // last reset the worklet acknowledged
+const limiterResetWaiters = new Map(); // seq -> finish(), resolved when that reset is applied
+let limiterQuiet = Promise.resolve(); // settles after the last tab's reset + suspend
+const RESET_ACK_TIMEOUT_MS = 100; // a suspended worklet may never render the reset; don't wedge
 // tabId -> { stream, source, preGain, filters[11], postGain, analyzer,
 //            lastAnalyzerUse, host, tab, bands[11], gain, presetName }
 const streams = {};
@@ -105,6 +115,12 @@ async function setupOutputNodes() {
     return analyzer;
   });
   outputTimeBuf = new Float32Array(4096);
+  // The worklet acknowledges a reset only after replacing its limiter state. Waiting for that ack
+  // is what orders "reset, then suspend, then the next capture's resume" — without it, the resume
+  // of a new round can overtake a still-queued reset.
+  outputLimiter.port.onmessage = ({ data }) => {
+    if (data?.type === 'reset') onLimiterResetAck(data.seq);
+  };
   outputLimiter.onprocessorerror = () => {
     engineFailure = 'Audio processor stopped; reload the extension';
     outputBus = null;
@@ -189,11 +205,35 @@ async function startCapture(streamId, tab, settings) {
     dlog('startCapture: superseded mid-await, dropped stream for tab', tab.id);
     return;
   }
-  pending.delete(tab.id);
 
   try {
-    if (tab.id in streams) stopStream(tab.id); // re-capture replaces old stream
-    if (Object.keys(streams).length === 0) audioContext.resume().catch((e) => dlog('resume failed:', e && e.message));
+    if (tab.id in streams) {
+      stopStream(tab.id); // re-capture replaces old stream
+      // Re-capturing the last tab empties the capture set too: the new chain must not read the
+      // previous round's delayed samples, so start the same clean reset/suspend hand-off.
+      if (Object.keys(streams).length === 0) quiesceOutput();
+    }
+    if (Object.keys(streams).length === 0) {
+      // The previous round may still be resetting the shared limiter and suspending. Wait for that
+      // hand-off to settle BEFORE resuming: a reset posted while the context is suspended lands
+      // only when rendering restarts, so resuming first would let the new chain's first samples
+      // reach the old limiter state. This is the ordering a stop-then-immediately-restart must
+      // preserve; `limiterQuiet` is a no-op when the output is already idle and clean.
+      await limiterQuiet;
+      // A disconnect (or a newer capture for this tab) may have landed while we waited.
+      if (pending.get(tab.id) !== token) {
+        stream.getTracks().forEach((t) => t.stop());
+        dlog('startCapture: superseded during output hand-off, dropped stream for tab', tab.id);
+        return;
+      }
+      await audioContext.resume().catch((e) => dlog('resume failed:', e && e.message));
+      // Belt and braces for the case where the reset acknowledgement timed out while the worklet
+      // was suspended: the context is rendering again, so re-post the reset and WAIT for it here,
+      // before the new chain is wired to the bus. Nothing else is captured, so this resets a silent
+      // output and cannot glitch another tab. When the earlier reset was acknowledged this is a
+      // no-op (`applied === seq`).
+      if (limiterResetApplied < limiterResetSeq) await resetOutputLimiter();
+    }
 
     const host = hostOf(tab.url);
     // Resolved by the service worker, so shortcuts and closing the popup cannot start a saved
@@ -224,19 +264,22 @@ async function startCapture(streamId, tab, settings) {
     track.onended = () => disconnectTab(tab.id); // tab closed / capture revoked
 
     streams[tab.id] = entry;
+    pending.delete(tab.id); // the chain is live; a later disconnect no longer cancels this capture
     dlog('capturing tab', tab.id, 'host', host, '— active streams:', Object.keys(streams).length);
     broadcastStatus();
   } catch (e) {
     // Chain construction threw (context closed, node limit, …) — stop the acquired stream so we
     // don't leave the tab captured with no way to reach it.
+    pending.delete(tab.id);
     try {
       stream.getTracks().forEach((t) => t.stop());
     } catch (x) {
       /* ignore */
     }
     // Mirror disconnectTab cleanup: the re-capture path may have emptied `streams` and resumed the
-    // context, so re-suspend when idle and refresh the popup (which would otherwise still list the tab).
-    if (audioContext && Object.keys(streams).length === 0) audioContext.suspend().catch((x) => dlog('suspend failed:', x && x.message));
+    // context, so reset the shared limiter and re-suspend when idle and refresh the popup (which
+    // would otherwise still list the tab).
+    if (audioContext && Object.keys(streams).length === 0) quiesceOutput();
     broadcastStatus();
     reportEngineError('startCapture: building chain failed', e);
   }
@@ -250,7 +293,18 @@ function stopStream(tabId) {
   } catch (x) {
     /* ignore */
   }
-  for (const node of [e.source, e.preGain, ...(e.filters || []), e.postGain, e.analyzer]) {
+  // Tear the spectrum tap down explicitly rather than waiting for the 1 s idle sweep: a stopped
+  // tab must not keep an analyser attached to postGain, and its buffers go with it.
+  if (e.analyzer) {
+    try {
+      e.postGain.disconnect(e.analyzer);
+    } catch (x) {
+      /* already disconnected */
+    }
+    e.analyzer = null;
+    e.freqBuf = null;
+  }
+  for (const node of [e.source, e.preGain, ...(e.filters || []), e.postGain]) {
     if (node) {
       try {
         node.disconnect();
@@ -262,14 +316,66 @@ function stopStream(tabId) {
   delete streams[tabId];
 }
 
+// Send the shared limiter back to its initial state. Resolves once the worklet has applied it —
+// or once the ack timeout fires, because a suspended worklet does not render and therefore never
+// acknowledges. Returning the sequence lets the caller know which reset finished.
+function resetOutputLimiter() {
+  const seq = ++limiterResetSeq;
+  const limiter = outputLimiter;
+  if (!limiter) return Promise.resolve(seq);
+  const applied = new Promise((resolve) => {
+    limiterResetWaiters.set(seq, resolve);
+    try {
+      limiter.port.postMessage({ type: 'reset', seq });
+    } catch (x) {
+      limiterResetWaiters.delete(seq);
+      resolve();
+    }
+  });
+  const timeout = new Promise((resolve) => setTimeout(resolve, RESET_ACK_TIMEOUT_MS));
+  return Promise.race([applied, timeout]).then(() => {
+    limiterResetWaiters.delete(seq);
+    return seq;
+  });
+}
+
+function onLimiterResetAck(seq) {
+  if (typeof seq !== 'number' || seq <= limiterResetApplied) return; // stale/duplicate ack
+  limiterResetApplied = seq;
+  const resolve = limiterResetWaiters.get(seq);
+  if (resolve) {
+    limiterResetWaiters.delete(seq);
+    resolve();
+  }
+}
+
+// The last captured tab stopped: reset the shared limiter, THEN suspend. The reset must be
+// confirmed before the suspension so a new round's resume cannot overtake it. The whole hand-off
+// is stored in `limiterQuiet`; startCapture awaits it before resuming so the order survives a
+// re-capture issued while the reset is still in flight.
+function quiesceOutput() {
+  const ctx = audioContext;
+  limiterQuiet = resetOutputLimiter().then((seq) => {
+    // A newer reset was posted after this one: a newer hand-off (or a re-capture of the last tab)
+    // owns the suspend now, and suspending here could pull the context out from under it.
+    if (limiterResetSeq !== seq) return;
+    // A new round already resumed and is live; leave the context running. (A capture still waiting
+    // on this hand-off is NOT a reason to skip: it resumes only AFTER `limiterQuiet` resolves, so
+    // it is suspended-then-resumed in the intended order.)
+    if (Object.keys(streams).length > 0) return;
+    if (!ctx) return;
+    return ctx.suspend().catch((e) => dlog('suspend failed:', e && e.message));
+  });
+  return limiterQuiet;
+}
+
 function disconnectTab(tabId) {
   pending.delete(tabId); // cancel an in-flight capture for this tab (startCapture stops its stream)
   stopStream(tabId);
   if (audioContext && Object.keys(streams).length === 0) {
     // Clear the delayed samples before an idle/resume cycle, so a later capture cannot replay
-    // the final 5 ms of the old tab or inherit its gain-reduction envelope.
-    outputLimiter?.port.postMessage({ type: 'reset' });
-    audioContext.suspend().catch((e) => dlog('suspend failed:', e && e.message));
+    // the final lookahead window of the old tab or inherit its gain-reduction envelope.
+    quiesceOutput();
   }
   broadcastStatus();
 }

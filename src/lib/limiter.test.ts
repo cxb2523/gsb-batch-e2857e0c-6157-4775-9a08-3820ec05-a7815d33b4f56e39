@@ -51,4 +51,28 @@ describe('shared output lookahead limiter', () => {
     const {output} = render([new Float32Array([NaN, Infinity, -Infinity, .1])]);
     expect(output[0].every(Number.isFinite)).toBe(true);
   });
+
+  it('a fresh limiter starts clean: no delayed samples and no inherited reduction', () => {
+    // This is exactly what the worklet's reset produces (a new LookaheadLimiter), so it is the
+    // property the engine relies on when the last captured tab stops.
+    const loud = new Float32Array(48000).fill(1.0); // drives the detector into reduction
+    const first = render([loud]).limiter;
+    expect(first.detector).toBeGreaterThan(first.safeCeiling); // reduction was engaged
+
+    const clean = new LookaheadLimiter(48000, 1);
+    expect(clean.detector).toBe(0);
+    expect(clean.at).toBe(0);
+    expect(clean.delay[0].every((v) => v === 0)).toBe(true);
+
+    // A restarted chain's first samples are silence (the delay line is empty), then the new
+    // input passes at unity — no replay of the previous tab, no inherited ducking.
+    const frames = clean.delaySamples * 3;
+    const quiet = Float32Array.from({ length: frames }, (_, i) => 0.1 * Math.sin(i * 0.2));
+    const out = new Float32Array(frames);
+    clean.process([quiet], [out]);
+    expect(out.slice(0, clean.delaySamples).every((v) => v === 0)).toBe(true);
+    for (let i = clean.delaySamples; i < frames; i++) {
+      expect(out[i]).toBeCloseTo(quiet[i - clean.delaySamples], 6);
+    }
+  });
 });

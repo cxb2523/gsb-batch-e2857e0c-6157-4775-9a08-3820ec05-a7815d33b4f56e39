@@ -364,6 +364,29 @@ describe('cross-file invariants', () => {
     expect(offscreenSrc, 'the FFT payload must be optional').toContain('if (!wantFft)');
   });
 
+  it('the shared limiter is reset once the last capture ends, before suspend and resume', () => {
+    // The audio bug this pins: the final tab stops, the context suspends, and the limiter keeps
+    // its delay ring and reduction envelope. The next capture then replays the old tab's last
+    // lookahead window or inherits its ducking. Resetting is only correct when NO tab remains
+    // — resetting with another tab still playing would glitch it — so the guard and the order
+    // are both asserted here.
+    const disconnect = offscreenSrc.match(/function disconnectTab\([\s\S]*?\n}/)?.[0] ?? '';
+    expect(disconnect, 'disconnectTab not found').toBeTruthy();
+    // Only an EMPTY capture set triggers the reset.
+    expect(disconnect, 'the reset must be gated on no remaining tabs').toMatch(/Object\.keys\(streams\)\.length === 0\)[\s\S]*?quiesceOutput\(\)/);
+    // It waits for the reset before suspending, not the other way round.
+    const quiesce = offscreenSrc.match(/function quiesceOutput\([\s\S]*?\n}/)?.[0] ?? '';
+    expect(quiesce, 'quiesceOutput not found').toBeTruthy();
+    expect(quiesce, 'reset first').toContain('resetOutputLimiter()');
+    expect(quiesce, 'then suspend inside the reset continuation').toMatch(/\.then\(\(seq\)[\s\S]*?ctx\.suspend\(\)/);
+    // The ack is what orders reset -> suspend; without waiting for it a new resume can win the race.
+    expect(offscreenSrc, 'the worklet must acknowledge the applied reset').toContain('onLimiterResetAck');
+    expect(offscreenSrc, 'a resume must wait for the hand-off').toMatch(/await limiterQuiet/);
+    // A stopped tab's spectrum tap is torn down, not left for the 1 s idle sweep.
+    const stop = offscreenSrc.match(/function stopStream\([\s\S]*?\n}/)?.[0] ?? '';
+    expect(stop, 'stopStream must detach the tab analyzer').toContain('e.postGain.disconnect(e.analyzer)');
+  });
+
   it('arrows shape the band on a dot and move the caret in a field', () => {
     // The conflict this layout exists to avoid: pressing Left inside a number field must move the
     // text cursor, not retune the band. The separation is structural — the nudge handler lives on
