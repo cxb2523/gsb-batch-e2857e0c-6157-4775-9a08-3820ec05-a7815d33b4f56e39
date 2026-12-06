@@ -4,6 +4,12 @@
  * Users must wait too long to hear audio if buffer is too large.
  *
  * Returns Promise that resolves when entire stream is read and bytes queued for decoding
+ *
+ * Reading and buffer-writing are intentionally decoupled (setTimeout in
+ * _start()): a buffered _readIntoBuffer() callback can still be queued after
+ * abort() has run.  Every callback path therefore re-checks the aborted flag
+ * before touching onRead/onBufferFull, and abort() detaches those callbacks so
+ * an aborted reader can never drive decoding or state updates again.
  */
 export class BufferedStreamReader {
   onRead;        // callback on every read. useful for speed calcs
@@ -13,6 +19,7 @@ export class BufferedStreamReader {
   bufferPos = 0; // last filled position in buffer
   isRunning;
   abortController;
+  _aborted = false;
 
   constructor(request, readBufferSize) {
     if (!(parseInt(readBufferSize) > 0))
@@ -23,15 +30,26 @@ export class BufferedStreamReader {
   }
 
   abort() {
+    this._aborted = true;
+
     if (this.abortController) {
       this.abortController.abort();
     }
+
+    // detach callbacks first: any read/buffer callback already queued on the
+    // event loop must not drive a decoder or state update after abort()
     this.request = null;
+    this.onRead = null;
+    this.onBufferFull = null;
   }
 
   async read() {
     if (this.isRunning) {
       return console.warn('cannot start - read in progess.');
+    }
+
+    if (this._aborted) {
+      return;
     }
 
     this.isRunning = true;
@@ -63,6 +81,13 @@ export class BufferedStreamReader {
 
     const read = async () => {
       const { value, done } = await reader.read();
+
+      // abort() may have run while the read was pending
+      if (this._aborted) {
+        reader.releaseLock && reader.releaseLock();
+        return;
+      }
+
       const byteLength = value? value.byteLength : 0;
       totalRead+= byteLength;
 
@@ -70,7 +95,8 @@ export class BufferedStreamReader {
         this.onRead({ bytes: value, totalRead, totalBytes, done });
       }
 
-      // avoid blocking read()
+      // avoid blocking read().  the callback may land after abort(), which is
+      // why _readIntoBuffer() re-checks _aborted before doing anything
       setTimeout(_ => this._readIntoBuffer({ value, done, request: this.request }));
       // console.log(this.request);
       // this._readIntoBuffer({ value, done });
@@ -84,7 +110,7 @@ export class BufferedStreamReader {
   }
 
   _requestIsAborted({ request }) {
-    return this.request !== request;
+    return this._aborted || this.request !== request;
   }
 
   _flushBuffer({ end, done, request }) {

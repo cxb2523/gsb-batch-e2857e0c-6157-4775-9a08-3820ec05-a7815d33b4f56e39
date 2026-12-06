@@ -1,58 +1,52 @@
 import { OpusStreamDecoder } from 'opus-stream-decoder';
 import { DecodedAudioPlaybackBuffer } from './modules/decoded-audio-playback-buffer.mjs';
+import { DecoderSession } from './modules/decoder-session.mjs';
 
-const decoder = new OpusStreamDecoder({ onDecode });
-const playbackBuffer = new DecodedAudioPlaybackBuffer({ onFlush });
-let sessionId, flushTimeoutId;
+// Every posted flush is tagged with the session that produced it so the main
+// thread can discard flushes from abandoned sessions.  onFlush itself only
+// runs for the active session (see DecoderSession), but the tag is captured
+// at flush time as defense in depth.
+const playbackBuffer = new DecodedAudioPlaybackBuffer({
+  onFlush: ({ left, right }) => {
+    const decoded = {
+      channelData: [left, right],
+      length: left.length,
+      numberOfChannels: 2,
+      sampleRate: 48000
+    };
 
-function evalSessionId(newSessionId) {
-  // detect new session and reset decoder
-  if (sessionId && sessionId === newSessionId) {
-    return;
+    self.postMessage(
+      { decoded, sessionId: decoderSession.sessionId },
+      [
+        decoded.channelData[0].buffer,
+        decoded.channelData[1].buffer
+      ]
+    );
   }
+});
 
-  sessionId = newSessionId;
-  playbackBuffer.reset();
-}
+const decoderSession = new DecoderSession({
+  playbackBuffer,
+  // A brand-new decoder is created for every session so no state from a
+  // previous stream (header parsing, internal sample history) survives.
+  createDecoder: onDecode => new OpusStreamDecoder({ onDecode })
+});
 
 self.onmessage = async (evt) => {
-  evalSessionId(evt.data.sessionId);
-  await decoder.ready;
-  decoder.decode(new Uint8Array(evt.data.decode));
-};
-
-function onDecode({ left, right, samplesDecoded, sampleRate }) {
-  // Decoder recovers when it receives new files, and samplesDecoded is negative.
-  // For cause, see https://github.com/AnthumChris/opus-stream-decoder/issues/7
-  if (samplesDecoded < 0) {
+  const { decode, sessionId } = evt.data;
+  if (!decode) {
     return;
   }
 
-  playbackBuffer.add({ left, right});
-  scheduleLastFlush();
-}
+  // Late bytes from an already-abandoned session are dropped in the worker and
+  // never reach a decoder or the playback buffer.  The main thread still tags
+  // and re-checks every flush as a second line of defense.
+  if (decoderSession.isStale(sessionId)) {
+    return;
+  }
 
-function onFlush({ left, right }) {
-  const decoded = {
-    channelData: [left, right],
-    length: left.length,
-    numberOfChannels: 2,
-    sampleRate: 48000
-  };
-
-  self.postMessage(
-    { decoded, sessionId },
-    [
-      decoded.channelData[0].buffer,
-      decoded.channelData[1].buffer
-    ]
-  );
-}
-
-// No End of file is signaled from decoder. This ensures last bytes always flush
-function scheduleLastFlush() {
-  clearTimeout(flushTimeoutId);
-  flushTimeoutId = setTimeout(_ => {
-    playbackBuffer.flush();
-  }, 100);
-}
+  // Resets decoder + playback buffer and cancels any pending tail flush from
+  // a previous session before any new bytes are decoded.
+  decoderSession.setSession(sessionId);
+  await decoderSession.decode({ bytes: new Uint8Array(decode), sessionId });
+};
