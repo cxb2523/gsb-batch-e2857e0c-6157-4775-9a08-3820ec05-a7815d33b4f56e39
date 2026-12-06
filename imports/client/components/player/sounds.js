@@ -1,55 +1,35 @@
 import { evalCode } from '../code/evalCode';
-import { stopTone, startTone, persistTone, initTonesModifiers } from './tones';
+import {
+  rebuildEngine,
+  buildSoundEntry,
+  removeSoundEntry,
+  teardownAll
+} from './tones';
 
-import {filter, isFunction, reduce, intersection, indexOf, find, isEqual, each, get} from 'lodash';
+// `window.tones` is created and owned by ./tones (the rebuild engine).
+// This module only forwards the legacy entry points used by Player so all
+// mutations go through the single rebuild chain.
 
-tones = []
-window.tones = tones
+// Rebuild the whole live set. Called on mount and whenever the selected
+// song's sound set changes (song switch, add/remove, mute, code update).
+export let updateAllSounds = (sounds, callbacks) =>
+  rebuildEngine(sounds, evalCode, callbacks)
 
-// when sound is created or updated, call that function to generate its tome
-export let updateSound = (sound, props) => {
+// Legacy entry point used by the per-sound watcher: tear the sound down and
+// rebuild only that sound through the same primitives as the full chain.
+// A muted sound is simply removed from the set.
+export let updateSound = (sound) => {
+  if (sound.muted) {
+    removeSoundEntry(sound)
+    return { status: 'ok' }
+  }
 
-  console.log('updateSound')
-  removeSound(sound, true)
-  console.log('updateSound removeSound')
-
-  if (sound.muted) return {status:'ok'}
-
-  let result = evalCode(sound.code)
-
-  if (result.status === 'err') return result
-
-  result = result.body
-  result = {soundId: sound._id, name: sound.name, tone: result.c, elementsToDispose: result.e, options: result.o}
-
-  startTone(result.tone)
-  console.log('updateSound starttone')
-
-  window.tones.push(result)
-
-  initTonesModifiers(result.options.vars)
-
-  persistTone(result)
-
-  return {status:'ok'}
+  removeSoundEntry(sound)
+  return buildSoundEntry(sound, evalCode)
 }
 
-// when tone get removed
-export let removeSound = (sound) => {
-  let old = find(window.tones, {'soundId': sound._id})
+// Legacy entry point: fully release a sound. Safe when already gone.
+export let removeSound = (sound) => removeSoundEntry(sound)
 
-  old && stopTone(old.tone)
-
-  if (get(old, 'elementsToDispose')) Tone.Transport.scheduleOnce(t => {
-    each(old.elementsToDispose, e => {
-      // if we have elementsToDispose, try to dispose them (tonejs)
-      if (isFunction(e.dispose)) try { e.dispose() } catch (e) { console.log('error when dispose() :'+ e.message) }
-
-      // then put them all equal to null to force the garbage collection process
-      e = null
-    })
-  }, 1)
-
-  window.tones = filter(window.tones, t => t.soundId !== sound._id)
-  Meteor.call('tones.removeFromSoundId', sound._id)
-}
+// Release the whole live set (Player unmount).
+export let teardownAllSounds = () => teardownAll()

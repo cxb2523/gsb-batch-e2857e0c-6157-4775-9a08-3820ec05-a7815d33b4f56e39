@@ -27,8 +27,13 @@ class MixerScreen2 extends React.Component {
     // get the selected song and its related sounds
     let selectedSong = find(nextProps.songs, {selected: true})
 
-    if (!selectedSong) return false
+    if (!selectedSong) {
+      nextState.songSounds = []
+      nextState.selectedSong = false
+      return false
+    }
     let songSounds = times(selectedSong.sounds.length, id => Sounds.findOne(selectedSong.sounds[id]))
+      .filter(sound => !!sound)
 
     nextState.songSounds = songSounds
     nextState.selectedSong = selectedSong

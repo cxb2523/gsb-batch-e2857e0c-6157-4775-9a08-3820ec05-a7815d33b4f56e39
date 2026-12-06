@@ -14,7 +14,10 @@ export default class Knob extends React.Component {
     let precision = decimals ? decimals.length : 0
 
     // console.log(props.initVal, )
-    let val = props.initVal ? props.initVal : props.val
+    // prefer the live value (restored knob position after a rebuild); fall
+    // back to the init value embedded in the sound code when no live value is
+    // provided. != null also accepts a legitimate 0 value.
+    let val = props.val != null ? props.val : props.initVal
 
     this.state = {
       startingVal: 0,

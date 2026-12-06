@@ -1,17 +1,23 @@
-import { withTracker } from 'meteor/react-meteor-data';
 import { Meteor } from 'meteor/meteor'
 
 import React from 'react';
 
 import Tone from 'tone';
-import teoria from 'teoria'
-import _ from 'lodash'
 
 import styled from 'styled-components';
 
-import { updateSound, removeSound } from './sounds';
-import { soundsWatcher } from './soundsWatcher';
+import { updateAllSounds, teardownAllSounds } from './sounds';
 import { observeTones } from './tones';
+
+// Compact fingerprint of the "current playing sound set". Only the membership,
+// mute state and code of a sound affect audio; name/tag changes must not
+// trigger a rebuild. Order is normalized so reorderings stay a no-op.
+const signatureOf = (sounds) =>
+  (sounds || [])
+    .filter(Boolean)
+    .map(s => `${s._id}|${s.muted ? 1 : 0}|${s.code}`)
+    .sort()
+    .join(';;')
 
 export default class Player extends React.Component {
 
@@ -20,6 +26,7 @@ export default class Player extends React.Component {
     this.state = {
       codeErrors: false
     }
+    this.lastSignature = null
   }
 
   componentDidMount () {
@@ -33,31 +40,40 @@ export default class Player extends React.Component {
 
     Tone.context.latencyHint = "interactive"
 
-    observeTones()
+    this.observerHandle = observeTones()
+
+    // build the initial live set: mount uses the same rebuild chain as every
+    // later change
+    this.rebuild(this.props.sounds)
+  }
+  // The "current playing sound set" is the only source of truth: any relevant
+  // change (song switch, sound add/remove, mute toggle, code update) goes
+  // through the exact same rebuild chain.
+  componentWillReceiveProps(nextProps) {
+    const nextSignature = signatureOf(nextProps.sounds)
+    if (nextSignature === this.lastSignature) return
+    this.rebuild(nextProps.sounds)
   }
 
-  // initializeSounds
-  componentWillReceiveProps(nextProps) {
-    let a =[this.props.sounds, nextProps.sounds]
+  rebuild = (sounds) => {
+    const errors = []
+    updateAllSounds(sounds, {
+      onError: (message) => errors.push(message)
+    })
+    this.lastSignature = signatureOf(sounds)
 
-    soundsWatcher({
-      array1: nextProps.sounds,
-      array2: this.props.sounds,
-      added: s => {
-        updateSound(s)
-      },
-      updated: (s, p) => {
-        let result = updateSound(s)
-        result.status === 'err' ? this.setState({codeErrors: result.body}) : this.setState({codeErrors: false})
-      },
-      deleted: s => {
-        removeSound(s)
-      },
-      nothing: (s, p) => console.log('nothing', p)
+    this.setState({
+      codeErrors: errors.length ? errors.join('\n') : false
     })
   }
 
   componentWillUnmount () {
+    // stop reacting to collection changes before releasing everything
+    this.observerHandle && this.observerHandle.stop && this.observerHandle.stop()
+
+    // release every live tone and clear the transport events they own;
+    // the transport loop itself is stopped as before
+    teardownAllSounds()
     Tone.Transport.stop()
   }
 

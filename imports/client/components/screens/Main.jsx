@@ -35,7 +35,14 @@ export class MainScreen extends React.Component {
   componentWillUpdate(nextProps, nextState) {
     // get the selected song and its related sounds
     let selectedSong = find(nextProps.songs, {selected: true})
+    if (!selectedSong) {
+      nextState.songSounds = []
+      nextState.selectedSong = false
+      return
+    }
+    // filter out orphan ids (a sound can be deleted before the song is cleaned)
     let songSounds = times(selectedSong.sounds.length, id => Sounds.findOne(selectedSong.sounds[id]))
+      .filter(sound => !!sound)
 
     nextState.songSounds = songSounds
     nextState.selectedSong = selectedSong
