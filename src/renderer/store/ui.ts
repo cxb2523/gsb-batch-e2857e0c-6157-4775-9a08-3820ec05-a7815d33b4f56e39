@@ -1,0 +1,494 @@
+/**
+ * UI store — visibility of app-level overlays.
+ *
+ * These flags used to be `useState` inside App, which meant only App's own
+ * buttons could open a dialog. The keyboard layer (upstream #164) lives outside
+ * that component and needs the same switches, so ownership moved here rather
+ * than threading callbacks down through the tree.
+ *
+ * Workspace arrangement lives here for a different reason: it is persisted, so it
+ * has to outlive any one component's mount.
+ */
+
+import { create } from 'zustand';
+import {
+  DEFAULT_APPEARANCE,
+  narrowAppearance,
+  type Appearance,
+} from '../lib/appearance';
+import {
+  DEFAULT_SHORTCUT_PRESET,
+  asShortcutPresetId,
+  type ShortcutPresetId,
+} from '../../shared/editor/shortcuts';
+import { asGuideKind, type GuideKind } from '../../shared/preview/guides';
+import {
+  isDetachablePanel,
+  type DetachablePanel,
+} from '../../shared/ui/detached-panels';
+import {
+  DEFAULT_PANEL_GROUPS,
+  PANEL_KEYS,
+  assignPanelToGroup,
+  isPanelKey,
+  normalizePanelGroups,
+  samePanelGroups,
+  type PanelGroup,
+  type PanelKey,
+  type PanelVisibility,
+} from '../../shared/ui/panel-groups';
+import {
+  DEFAULT_LAYOUT,
+  asLayoutPreset,
+  type LayoutPreset,
+} from '../../shared/ui/workspace-layout';
+
+const GUIDES_STORAGE_KEY = 'palmier.preview.guides';
+const PANELS_STORAGE_KEY = 'palmier.layout.panels';
+const PANEL_GROUPS_STORAGE_KEY = 'palmier.layout.panelGroups';
+const LAYOUT_STORAGE_KEY = 'palmier.layout.preset';
+const SPLITS_STORAGE_KEY = 'palmier.layout.splits';
+const SHORTCUT_PRESET_STORAGE_KEY = 'palmier.shortcuts.preset';
+const APPEARANCE_STORAGE_KEY = 'palmier.ui.appearance';
+
+// Re-exported so callers keep importing the panel vocabulary from the store.
+export type { PanelKey, PanelVisibility } from '../../shared/ui/panel-groups';
+
+/** Persisted layout preset, or the default when unset or unrecognized. */
+function loadLayout(): LayoutPreset {
+  try {
+    return asLayoutPreset(window.localStorage?.getItem(LAYOUT_STORAGE_KEY)) ?? DEFAULT_LAYOUT;
+  } catch {
+    return DEFAULT_LAYOUT;
+  }
+}
+
+function saveLayout(preset: LayoutPreset): void {
+  try {
+    window.localStorage?.setItem(LAYOUT_STORAGE_KEY, preset);
+  } catch {
+    // A full or unavailable storage quota must not break the switch itself.
+  }
+}
+
+/** Persisted keyboard preset, or the default when unset or unrecognized (#579). */
+function loadShortcutPreset(): ShortcutPresetId {
+  try {
+    return asShortcutPresetId(window.localStorage?.getItem(SHORTCUT_PRESET_STORAGE_KEY))
+      ?? DEFAULT_SHORTCUT_PRESET;
+  } catch {
+    return DEFAULT_SHORTCUT_PRESET;
+  }
+}
+
+function saveShortcutPreset(preset: ShortcutPresetId): void {
+  try {
+    window.localStorage?.setItem(SHORTCUT_PRESET_STORAGE_KEY, preset);
+  } catch {
+    // A full or unavailable storage quota must not break the switch itself.
+  }
+}
+
+/** Persisted appearance, or follow-the-system when unset or unrecognized. */
+function loadAppearance(): Appearance {
+  try {
+    return narrowAppearance(window.localStorage?.getItem(APPEARANCE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_APPEARANCE;
+  }
+}
+
+function saveAppearance(appearance: Appearance): void {
+  try {
+    window.localStorage?.setItem(APPEARANCE_STORAGE_KEY, appearance);
+  } catch {
+    // A full or unavailable storage quota must not break the switch itself.
+  }
+}
+
+/** Media and Inspector in, Agent and Export out — the first-run editing layout. */
+const DEFAULT_PANELS: PanelVisibility = { media: true, inspector: true, agent: false, export: false };
+
+/**
+ * Read the persisted panel layout, keeping only recognized boolean flags.
+ *
+ * Same treatment as the guide set: the stored value is user-writable and may
+ * have been written by a build with a different set of panels, so each key is
+ * narrowed rather than trusted. Anything unusable falls back to that panel's
+ * default instead of preventing the app from starting.
+ */
+function loadPanels(): PanelVisibility {
+  try {
+    const raw = window.localStorage?.getItem(PANELS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_PANELS };
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return { ...DEFAULT_PANELS };
+    const stored = parsed as Partial<Record<PanelKey, unknown>>;
+    const panels = { ...DEFAULT_PANELS };
+    for (const key of PANEL_KEYS) {
+      if (typeof stored[key] === 'boolean') panels[key] = stored[key];
+    }
+    return panels;
+  } catch {
+    return { ...DEFAULT_PANELS };
+  }
+}
+
+function savePanels(panels: PanelVisibility): void {
+  try {
+    window.localStorage?.setItem(PANELS_STORAGE_KEY, JSON.stringify(panels));
+  } catch {
+    // A full or unavailable storage quota must not break the toggle itself.
+  }
+}
+
+/**
+ * Read persisted tab grouping, degrading to independent columns on anything
+ * unusable. `normalizePanelGroups` owns the narrowing rules (unknown keys
+ * dropped, no duplicates, omitted panels restored to their own region).
+ */
+function loadPanelGroups(): PanelGroup[] {
+  try {
+    const raw = window.localStorage?.getItem(PANEL_GROUPS_STORAGE_KEY);
+    if (!raw) return normalizePanelGroups(DEFAULT_PANEL_GROUPS);
+    return normalizePanelGroups(JSON.parse(raw));
+  } catch {
+    return normalizePanelGroups(DEFAULT_PANEL_GROUPS);
+  }
+}
+
+function savePanelGroups(groups: readonly PanelGroup[]): void {
+  try {
+    window.localStorage?.setItem(PANEL_GROUPS_STORAGE_KEY, JSON.stringify(groups));
+  } catch {
+    // A full or unavailable storage quota must not break regrouping.
+  }
+}
+
+/** Order-sensitive equality, so a redundant broadcast does not repaint. */
+function sameDetachables(a: readonly DetachablePanel[], b: readonly DetachablePanel[]): boolean {
+  return a.length === b.length && a.every((panel, index) => panel === b[index]);
+}
+
+/**
+ * Read persisted guide selection, discarding anything unrecognized.
+ *
+ * The stored value is user-writable and may have been written by a different
+ * build, so each entry is narrowed rather than trusted. A parse failure falls
+ * back to no guides instead of preventing the app from starting.
+ */
+function loadGuides(): Set<GuideKind> {
+  try {
+    const raw = window.localStorage?.getItem(GUIDES_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    const kinds = parsed.map(asGuideKind).filter((kind): kind is GuideKind => kind !== null);
+    return new Set(kinds);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveGuides(guides: ReadonlySet<GuideKind>): void {
+  try {
+    window.localStorage?.setItem(GUIDES_STORAGE_KEY, JSON.stringify([...guides]));
+  } catch {
+    // A full or unavailable storage quota must not break the toggle itself.
+  }
+}
+
+/**
+ * Draggable workspace dividers (upstream #286's resizable-splitters gap).
+ *
+ * Each key is one divider position in px. Defaults match the recorded
+ * first-run rendered matrix so enabling dragging changes nothing until the
+ * user actually drags.
+ */
+export type SplitKey = 'mediaWidth' | 'inspectorWidth' | 'previewWidth' | 'timelineHeight';
+
+const SPLIT_KEYS: readonly SplitKey[] = ['mediaWidth', 'inspectorWidth', 'previewWidth', 'timelineHeight'];
+
+export const SPLITS_DEFAULTS: Record<SplitKey, number> = {
+  mediaWidth: 480,
+  inspectorWidth: 320,
+  previewWidth: 608,
+  timelineHeight: 350,
+};
+
+/** Floors mirror the panel/preview/timeline minimums the layout already enforces. */
+export const SPLITS_LIMITS: Record<SplitKey, { min: number; max: number }> = {
+  mediaWidth: { min: 200, max: 720 },
+  inspectorWidth: { min: 200, max: 560 },
+  previewWidth: { min: 300, max: 1100 },
+  timelineHeight: { min: 160, max: 600 },
+};
+
+function clampSplit(key: SplitKey, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return SPLITS_DEFAULTS[key];
+  const { min, max } = SPLITS_LIMITS[key];
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function loadSplits(): Record<SplitKey, number> {
+  try {
+    const raw = window.localStorage?.getItem(SPLITS_STORAGE_KEY);
+    if (!raw) return { ...SPLITS_DEFAULTS };
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return { ...SPLITS_DEFAULTS };
+    const stored = parsed as Partial<Record<SplitKey, unknown>>;
+    const splits = { ...SPLITS_DEFAULTS };
+    for (const key of SPLIT_KEYS) {
+      // Present-but-unusable falls back to the default; a usable value is
+      // clamped into range rather than rejected, matching main's settings.
+      if (stored[key] !== undefined) splits[key] = clampSplit(key, stored[key]);
+    }
+    return splits;
+  } catch {
+    return { ...SPLITS_DEFAULTS };
+  }
+}
+
+function saveSplits(splits: Record<SplitKey, number>): void {
+  try {
+    window.localStorage?.setItem(SPLITS_STORAGE_KEY, JSON.stringify(splits));
+  } catch {
+    // A full or unavailable storage quota must not break the drag itself.
+  }
+}
+
+interface UiState {
+  /** Keyboard shortcut reference (F1 or ?). */
+  shortcutHelpOpen: boolean;
+  /** Command palette (Ctrl+K) — searchable inventory of every editing command. */
+  commandPaletteOpen: boolean;
+  /**
+   * Composition guides drawn over the preview (#167).
+   *
+   * View-only: the set is read by the preview overlay and never reaches the
+   * compositor or the exporter, so guides cannot be baked into an output file.
+   */
+  guides: ReadonlySet<GuideKind>;
+  /**
+   * Which side panels are showing (upstream #286).
+   *
+   * Persisted, because the request is to be able to work in a reduced layout —
+   * "only the timeline and video in view" — and a layout that resets on every
+   * launch means re-hiding the same panels each time. Ownership sits here rather
+   * than in App so the state survives a remount and can be read from anywhere.
+   */
+  panels: PanelVisibility;
+  /**
+   * Which panels share a region as tabs (upstream #286).
+   *
+   * Orthogonal to both `panels` and `layout`: a partition of the panels into
+   * ordered groups, the first entry of each being the region anchor. Persisted
+   * for the same reason as everything else here — a user who tabs the Agent and
+   * Media together expects that to survive a restart — and narrowed on read.
+   */
+  groups: PanelGroup[];
+  /**
+   * Panels currently living in their own OS window (upstream #286).
+   *
+   * Never persisted: windows die with the process, so a stored set would
+   * suppress a panel that is actually docked. The main process is the source
+   * of truth; this mirrors `panels:list-detached` on boot and every
+   * `panels:detached-changed` broadcast. A detached panel is suppressed in the
+   * main workspace — moved, never rendered twice — and the Agent moves only
+   * with a transcript hand-off (see `ai:get-session`).
+   */
+  detached: DetachablePanel[];
+  /**
+   * How the workspace is arranged (upstream PR #430).
+   *
+   * Orthogonal to `panels`: the preset decides where things sit, the toggles
+   * decide which of them are present.
+   */
+  layout: LayoutPreset;
+  /**
+   * Divider positions for the workspace (upstream #286), in px. Persisted so
+   * a resized workspace survives a restart, like the panel flags above.
+   */
+  splits: Record<SplitKey, number>;
+  /**
+   * Which keyboard preset the handler and help sheet read (upstream #579).
+   *
+   * Persisted like the layout: FCP muscle memory is a per-machine choice, not a
+   * per-project one, and it must survive a restart. UI-only — switching never
+   * reaches the project, so it produces no undo entry.
+   */
+  shortcutPreset: ShortcutPresetId;
+  /**
+   * Theme preference (upstream PR #430's Theme half): follow the OS, or an
+   * explicit light/dark override. Persisted like the layout, UI-only, no undo
+   * entry.
+   */
+  appearance: Appearance;
+
+  openShortcutHelp: () => void;  closeShortcutHelp: () => void;
+  toggleShortcutHelp: () => void;
+  openCommandPalette: () => void; closeCommandPalette: () => void;
+  toggleCommandPalette: () => void;
+  toggleGuide: (kind: GuideKind) => void;
+  /** Show or hide both safe-area guides together. */
+  setSafeAreaGuides: (visible: boolean) => void;
+  clearGuides: () => void;
+  togglePanel: (panel: PanelKey) => void;
+  /** Restore the first-run layout. */
+  resetPanels: () => void;
+  /** Put `panel` in the same region as `anchor`; anchoring it to itself ungroups. */
+  assignPanel: (panel: PanelKey, anchor: PanelKey) => void;
+  /** Mirror an announced detached set, narrowed; re-attached panels go standalone. */
+  setDetachedPanels: (value: unknown) => void;
+  setLayout: (preset: LayoutPreset) => void;
+  /** Move one divider; the value is clamped into range and persisted. */
+  setSplit: (key: SplitKey, value: number) => void;
+  /** Restore every divider to its default position. */
+  resetSplits: () => void;
+  /** Switch keyboard preset; the value is narrowed and persisted. */
+  setShortcutPreset: (preset: ShortcutPresetId) => void;
+  /** Switch appearance; the value is narrowed and persisted. */
+  setAppearance: (appearance: Appearance) => void;
+}
+
+export const useUiStore = create<UiState>((set) => ({
+  shortcutHelpOpen: false,
+  commandPaletteOpen: false,
+  guides: loadGuides(),
+  panels: loadPanels(),
+  groups: loadPanelGroups(),
+  detached: [],
+  layout: loadLayout(),
+  splits: loadSplits(),
+  shortcutPreset: loadShortcutPreset(),
+  appearance: loadAppearance(),
+
+  openShortcutHelp: () => set({ shortcutHelpOpen: true }),
+  closeShortcutHelp: () => set({ shortcutHelpOpen: false }),
+  toggleShortcutHelp: () => set((state) => ({ shortcutHelpOpen: !state.shortcutHelpOpen })),
+
+  openCommandPalette: () => set({ commandPaletteOpen: true }),
+  closeCommandPalette: () => set({ commandPaletteOpen: false }),
+  toggleCommandPalette: () => set((state) => ({ commandPaletteOpen: !state.commandPaletteOpen })),
+
+  // Replaced rather than mutated, so subscribers actually see the change.
+  toggleGuide: (kind) =>
+    set((state) => {
+      const next = new Set(state.guides);
+      if (next.has(kind)) next.delete(kind);
+      else next.add(kind);
+      saveGuides(next);
+      return { guides: next };
+    }),
+
+  setSafeAreaGuides: (visible) =>
+    set((state) => {
+      const next = new Set(state.guides);
+      for (const kind of ['actionSafe', 'titleSafe'] as const) {
+        if (visible) next.add(kind);
+        else next.delete(kind);
+      }
+      saveGuides(next);
+      return { guides: next };
+    }),
+
+  clearGuides: () =>
+    set(() => {
+      const next = new Set<GuideKind>();
+      saveGuides(next);
+      return { guides: next };
+    }),
+
+  togglePanel: (panel) =>
+    set((state) => {
+      const next = { ...state.panels, [panel]: !state.panels[panel] };
+      savePanels(next);
+      return { panels: next };
+    }),
+
+  resetPanels: () =>
+    set(() => {
+      const next = { ...DEFAULT_PANELS };
+      savePanels(next);
+      return { panels: next };
+    }),
+
+  assignPanel: (panel, anchor) =>
+    set((state) => {
+      // Both ends are guarded so an untyped caller cannot persist a grouping
+      // the renderer could not place.
+      if (!isPanelKey(panel) || !isPanelKey(anchor)) return {};
+      const next = assignPanelToGroup(state.groups, panel, anchor);
+      if (samePanelGroups(next, state.groups)) return {};
+      savePanelGroups(next);
+      return { groups: next };
+    }),
+
+  setDetachedPanels: (value) =>
+    set((state) => {
+      // The main process narrows too, but an IPC payload is untrusted input:
+      // unknown keys are dropped and duplicates collapse. Garbage degrades to
+      // nothing-detached, which restores panels rather than hiding them.
+      const next = Array.isArray(value)
+        ? [...new Set(value.filter(isDetachablePanel))]
+        : [];
+      if (sameDetachables(next, state.detached)) return {};
+      // A panel coming back renders standalone instead of rejoining the group
+      // it left: that group may not exist any more, and guessing is how a
+      // panel silently lands somewhere the user never put it.
+      let groups = state.groups;
+      for (const panel of state.detached) {
+        if (!next.includes(panel)) groups = assignPanelToGroup(groups, panel, panel);
+      }
+      return {
+        detached: next,
+        groups: samePanelGroups(groups, state.groups) ? state.groups : groups,
+      };
+    }),
+
+  setLayout: (preset) =>
+    set((state) => {
+      // Guarded so a bad value from a caller cannot persist and then be read
+      // back as the active layout on the next launch.
+      const next = asLayoutPreset(preset);
+      if (next === null || next === state.layout) return {};
+      saveLayout(next);
+      return { layout: next };
+    }),
+
+  setSplit: (key, value) =>
+    set((state) => {
+      const clamped = clampSplit(key, value);
+      if (clamped === state.splits[key]) return {};
+      const next = { ...state.splits, [key]: clamped };
+      saveSplits(next);
+      return { splits: next };
+    }),
+
+  resetSplits: () =>
+    set(() => {
+      const next = { ...SPLITS_DEFAULTS };
+      saveSplits(next);
+      return { splits: next };
+    }),
+
+  setShortcutPreset: (preset) =>
+    set((state) => {
+      // Guarded like setLayout: a bad value from an untyped caller cannot
+      // persist and then be read back as the active preset on the next launch.
+      const next = asShortcutPresetId(preset);
+      if (next === null || next === state.shortcutPreset) return {};
+      saveShortcutPreset(next);
+      return { shortcutPreset: next };
+    }),
+
+  setAppearance: (appearance) =>
+    set((state) => {
+      // Guarded like setLayout: a bad value cannot persist and then be read
+      // back as the active theme on the next launch.
+      const next = narrowAppearance(appearance);
+      if (next === state.appearance) return {};
+      saveAppearance(next);
+      return { appearance: next };
+    }),
+}));

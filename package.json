@@ -1,0 +1,148 @@
+{
+  "name": "palmier-pro-windows",
+  "version": "0.1.0",
+  "description": "Early-stage Windows rebuild of Palmier Pro: an AI-native video editor built with Electron, React, Rust/wgpu, FFmpeg, and MCP.",
+  "author": {
+    "name": "Palmier Pro Windows Contributors",
+    "email": "151734681+MadeNavaneeth@users.noreply.github.com"
+  },
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "type": "module",
+  "main": "dist/main/index.js",
+  "scripts": {
+    "dev": "vite",
+    "dev:electron": "vite",
+    "start": "vite build && electron .",
+    "build": "tsc && vite build && electron-builder",
+    "build:app": "vite build",
+    "build:renderer": "vite build",
+    "build:main": "vite build",
+    "build:preload": "vite build",
+    "build:rust": "cd native && npm run build",
+    "native:check": "node scripts/native-addon.mjs --check",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "evals": "vitest run src/main/ai/evals",
+    "lint": "eslint src/ --ext .ts,.tsx",
+    "upstream:audit": "node scripts/upstream-audit.mjs",
+    "upstream:audit:write": "node scripts/upstream-audit.mjs --write",
+    "upstream:audit:check": "node scripts/upstream-audit.mjs --check",
+    "upstream:record:edit": "node scripts/upstream-record-edit.mjs",
+    "ui:probe": "node scripts/ui-probe.mjs",
+    "clean": "rimraf dist out",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder",
+    "dist:linux": "npm run build:rust && tsc && vite build && electron-builder --linux",
+    "dist:win": "npm run build:rust && tsc && vite build && electron-builder --win"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "@modelcontextprotocol/node": "^2.0.0",
+    "@modelcontextprotocol/server": "^2.0.0",
+    "electron-log": "^5.4.4",
+    "electron-store": "^11.0.2",
+    "electron-updater": "^6.8.9",
+    "fluent-ffmpeg": "^2.1.3",
+    "lucide-react": "^0.468.0",
+    "nanoid": "^5.1.5",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "^3.25.36",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "@napi-rs/cli": "^3.0.0-alpha.86",
+    "@tailwindcss/postcss": "^4.3.3",
+    "@types/fluent-ffmpeg": "^2.1.27",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.6",
+    "@typescript-eslint/eslint-plugin": "^8.33.1",
+    "@typescript-eslint/parser": "^8.33.1",
+    "@vitejs/plugin-react": "^4.5.2",
+    "concurrently": "^9.1.2",
+    "electron": "^43.4.1",
+    "electron-builder": "^26.0.12",
+    "eslint": "^9.28.0",
+    "postcss": "^8.5.25",
+    "rimraf": "^6.0.1",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vite-plugin-electron": "^0.29.0",
+    "vite-plugin-electron-renderer": "^0.14.6",
+    "vitest": "^3.2.3",
+    "wait-on": "^8.0.3"
+  },
+  "build": {
+    "appId": "io.palmier.pro.windows",
+    "productName": "Palmier Pro",
+    "directories": {
+      "output": "out"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "files": [
+      "dist/**/*",
+      "native/palmier-compositor.node"
+    ],
+    "extraResources": [
+      {
+        "from": "native/",
+        "to": "native/",
+        "filter": [
+          "palmier-compositor.node"
+        ]
+      }
+    ],
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "license": "LICENSE"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": ["x64"]
+        },
+        {
+          "target": "deb",
+          "arch": ["x64"]
+        }
+      ],
+      "category": "Video",
+      "mimeTypes": ["video/*", "audio/*"],
+      "desktop": {
+        "entry": {
+          "Name": "Palmier Pro"
+        }
+      }
+    },
+    "publish": {
+      "provider": "github",
+      "releaseType": "release"
+    }
+  }
+}
