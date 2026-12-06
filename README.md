@@ -160,10 +160,13 @@ polyreel/
   probe.py      background probing of each file's shape and length
   ui.py         playlist drawer, traffic light and close-button widgets
   app.py        main window tying it together
-tests/          pytest suite for the pure-Python parts
+tests/          pytest suite (pure-Python parts, plus a live tile-reuse check)
 ```
 
-Run the tests with `pip install pytest && python -m pytest`.
+Run the tests with `pip install pytest && python -m pytest`.  The tile-reuse
+check (`tests/live_reuse_check.py`) drives a real libmpv player and needs the
+same libmpv as Polyreel itself; it makes its own tiny sample videos, so there
+is nothing extra to download.  Without libmpv, the rest of the suite still runs.
 
 ## Notes
 

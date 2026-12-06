@@ -415,7 +415,15 @@ class MainWindow(QMainWindow):
             tile, it = self._to_load.pop(0)
             if self.tiles.get(it.id) is not tile:
                 continue                  # skipped or bumped before it started
+            if not tile.is_stopped:
+                # Reused before its stop had gone through: the player runs
+                # the stop, then the reset, then the load, in that order, so
+                # this is safe; it only means the file opens a moment later.
+                PROFILER.log("wall", f"#{tile.num} reused while still stopping")
             tile.load(it, start=it.resume_pos, hwdec=self.settings.hwdec)
+            # After the clean start: the sound mode decides how a new video
+            # begins, and the wall's pause state is applied on top.
+            tile.user_muted = self.settings.sound == "silent"
             tile.set_paused(self.paused_all)
             self._loading.append(tile)
             started.append(tile)
@@ -443,6 +451,8 @@ class MainWindow(QMainWindow):
     def _release(self, tile: VideoTile) -> None:
         tile.stop()
         tile.set_muted(True)
+        tile.user_muted = True          # nothing of the last file's sound state
+        tile.keep_sound = False         # ...or its hand-set volume carries over
         self.pool.append(tile)
 
     def _rect_for(self, r: L.Rect, sx: float = 1.0, sy: float = 1.0) -> QRect:

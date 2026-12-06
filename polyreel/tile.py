@@ -17,6 +17,7 @@ from .perf import Sample
 from .profiler import PROFILER
 
 ANIM_MS = 260
+DEFAULT_VOLUME = 100
 # Properties watched continuously; they change rarely.  Position and
 # dropped-frame counts change with nearly every frame, and a Python callback
 # per frame per video swamps a big wall, so those are asked for (``poll``).
@@ -81,6 +82,11 @@ class VideoTile(QWidget):
         self.num = next(_numbers)   # for the performance log
         self.item = None
         self._active = False     # true once the current file has loaded
+        self._entry = 0          # playlist entry of the file on screen (0 = none)
+        self._prev_entry = 0     # entry of the file it replaced (late answers name it)
+        self._eof_ready = False  # the current file has been seen not-at-its-end
+        self._retired = False    # shut down for good: just ignore it
+        self._hwdec = hwdec
         self._muted = True
         self._paused = False
         self.zoom = 1.0          # >1 enlarges the fitted video, cropping its edges
@@ -129,6 +135,9 @@ class VideoTile(QWidget):
         vo = os.environ.get("POLYREEL_VO")  # e.g. "x11" for headless testing
         if vo:
             opts["vo"] = vo
+        ao = os.environ.get("POLYREEL_AO")  # e.g. "null" for headless testing
+        if ao:
+            opts["ao"] = ao
         self.player = None
         self._pending: list[tuple] = []   # commands waiting to be sent, in order
         self._retry_due = False
@@ -207,30 +216,85 @@ class VideoTile(QWidget):
             self._retry_due = True
             QTimer.singleShot(100, self._send_pending)
 
+    def _reset_for(self, start: float, loop: bool, hwdec: str | None) -> None:
+        """Put the player back to how a brand-new file starts.
+
+        A reused tile otherwise keeps the last video's pause, mute, volume,
+        loop and crop, so the next file appears paused, silent or zoomed.
+        The commands are queued in order and mpv runs them in order, so the
+        reset always lands before the load that follows it."""
+        # Clear the last file first.  A file that played to its end is held
+        # paused at its last frame, and mpv ignores "pause no" until that is
+        # cleared, which would leave the new file paused.  (Stopping an idle
+        # player is harmless, and a stop already queued is simply repeated.)
+        self._command("stop")
+        self.set_paused(False)          # never start a new file held up
+        self._set("pause", False)       # (...even if its flag already says so)
+        self.set_muted(True)            # the sound mode's own state is applied again after
+        self._set("mute", True)
+        self.set_volume(DEFAULT_VOLUME)
+        self.keep_sound = False         # a hand-set volume belonged to the last file
+        self.user_muted = False         # ...and so did its own speaker button
+        self.set_zoom_now(1.0)          # no crop from the last file's cell
+        self._set("loop-file", "inf" if loop else "no")
+        self._set("start", f"{start:.3f}" if start > 0 else "none")
+        self._set("hwdec", hwdec or self._hwdec)
+        self._state.update({"time-pos": 0.0, "volume": float(DEFAULT_VOLUME)})
+
     # -- mpv callbacks (event thread) ----------------------------------------
     def _on_event(self, event) -> None:
         name = event.event_id.value
-        if name == mpv.MpvEventID.FILE_LOADED:
+        if name == mpv.MpvEventID.START_FILE:
+            # The player has taken on the file we just loaded: its playlist
+            # entry is now the one the events below are about, and any event
+            # naming an older entry is about the file before it.
+            entry = getattr(event.data, "playlist_entry_id", 0)
+            if entry:
+                self._entry = entry
+        elif name == mpv.MpvEventID.FILE_LOADED:
+            if self.item is None:
+                return          # a load nobody is waiting for (e.g. from before a stop)
             self._active = True
+            # From here the file can end; an "ended" report still queued for
+            # the file before it has already been delivered by now.
+            self._eof_ready = True
             if self._load_sent:
                 PROFILER.log("player", f"#{self.num} loaded in {time.monotonic() - self._load_sent:.2f}s")
         elif name == mpv.MpvEventID.END_FILE:
             data = event.data
-            if data is not None and data.reason == mpv.MpvEventEndFile.ERROR and self.item is not None:
+            if data is None:
+                return
+            entry = getattr(data, "playlist_entry_id", 0)
+            if entry and entry == self._prev_entry:
+                return      # about the file this one replaced, however late
+            if self.item is None:
+                return      # the file was stopped: its ending says nothing
+            if data.reason == mpv.MpvEventEndFile.ERROR:
+                # (A file that fails to open never becomes active.)
                 self._active = False
+                self._eof_ready = False
                 self.failed.emit(self, "could not be played")
 
     def _on_state(self, name, value) -> None:
-        if value is not None:
+        # Only answers about the file on screen count; a property that
+        # changed as the last file was stopped must not be recorded as the
+        # new file's own.
+        if value is not None and self.item is not None:
             self._state[name] = value
 
     def _on_eof(self, _name, value) -> None:
-        if value and self._active and self.item is not None:
+        # Only a file that has really been playing can report its end; a
+        # "reached the end" left over from the last file, delivered as the
+        # tile is handed over, must not finish the new one.
+        if not value or not self._eof_ready:
+            return
+        if self._active and self.item is not None:
             self._active = False
+            self._eof_ready = False
             self.finished.emit(self)
 
     def _on_video_params(self, _name, params) -> None:
-        if not params or not self._active:
+        if not params or not self._active or self.item is None:
             return
         try:
             w, h = float(params.get("dw") or 0), float(params.get("dh") or 0)
@@ -242,18 +306,22 @@ class VideoTile(QWidget):
             self.shape_changed.emit(self, w / h)
 
     def _on_double(self, state, *_):
-        if state and state[0] in "dp":      # mpv reports a double-click as down or press
+        if state and state[0] in "dp" and self.item is not None:   # mpv reports a double-click as down or press
             self.double_clicked.emit(self)
 
     def _on_right(self, state, *_):
-        if state and state[0] == "d":
+        if state and state[0] == "d" and self.item is not None:
             self.right_clicked.emit(self)
 
     # -- control (GUI thread) -------------------------------------------------
     def _command(self, *args, **kwargs) -> None:
         """Send a command without waiting for the player to carry it out
         (kept, in order, while the player starts or its queue is full)."""
-        if self.player is None and self._started.is_set():
+        if self._retired:
+            callback = kwargs.get("callback")
+            if callback:
+                callback(None, None)        # nothing is listening there any more
+        elif self.player is None and self._started.is_set():
             callback = kwargs.get("callback")
             if callback:
                 callback(None, None)        # no player: nothing to do
@@ -278,7 +346,7 @@ class VideoTile(QWidget):
     def poll(self) -> None:
         """Ask for the position and dropped-frame counters; the answer
         arrives in the background."""
-        if not self._active or self.player is None:
+        if not self._active or self.player is None or self._retired:
             return
         # (Once it is under way: the decoder isn't settled straight after loading.)
         if PROFILER.enabled and not self._media_logged and self._state["time-pos"] > 0.5:
@@ -295,11 +363,11 @@ class VideoTile(QWidget):
         self._command("expand-text", POLL_TEXT, callback=lambda e, r: self._on_poll(file, e, r))
 
     def _on_poll(self, file: int, error, result) -> None:   # event thread
-        self._poll_out = False
         if isinstance(error, mpv.EventOverflowError):
             PROFILER.log("player", f"#{self.num} message queue overflowed")
         if error is not None or file != self._file or not isinstance(result, str):
             return
+        self._poll_out = False      # an answer about this file, not the last one
         parts = result.split(" ")
         if len(parts) != 3:
             return
@@ -320,29 +388,34 @@ class VideoTile(QWidget):
     def load(self, item, start: float = 0.0, loop: bool = False, hwdec: str | None = None) -> None:
         self.item = item
         self._active = False
-        self._paused = False
-        if hwdec:
-            self._set("hwdec", hwdec)
-        self._set("start", f"{start:.3f}" if start > 0 else "none")
-        self._set("loop-file", "inf" if loop else "no")
-        self.set_volume(100)  # a reused tile starts at full volume again
-        self.keep_sound = False
-        self._set("pause", False)
+        self._prev_entry = self._entry or self._prev_entry
+        self._entry = 0                  # the player reports it on START_FILE
+        self._eof_ready = False
         self._file += 1
         self.polled_at = 0.0
+        self._poll_out = False           # the answer in flight is about the last file
         self._load_sent = time.monotonic()
         self._media_logged = False
         self._state.update({"time-pos": 0.0, "duration": item.duration or 0.0,
                             "frame-drop-count": 0, "decoder-frame-drop-count": 0})
+        # The whole handover goes into the player's queue in this order, and
+        # a player that is still stopping works through its queue in order:
+        # the reset, then the load.  Nothing from the last file can land in
+        # between and change the new one.
+        self._reset_for(start, loop, hwdec)
         self._command("loadfile", item.path)
 
     def stop(self) -> None:
         self.item = None
         self._active = False
+        self._prev_entry = self._entry or self._prev_entry
+        self._entry = 0
+        self._eof_ready = False
         if self._anim:
             self._anim.stop()
         self._file += 1
         self.polled_at = 0.0                  # nothing left over from the last file
+        self._poll_out = False
         self._state["time-pos"] = 0.0
         self._load_sent = 0.0
         self._stop_sent = time.monotonic()
@@ -379,6 +452,12 @@ class VideoTile(QWidget):
     def retire(self) -> None:
         """Shut the player down in the background, then delete the tile."""
         global _retirer
+        self._retired = True
+        self.item = None
+        self._active = False
+        self._file += 1
+        self._pending.clear()           # nothing more for a player that is going
+        self._poll_out = False
         self.hide()
         self.retired.connect(self.deleteLater)   # queued to the GUI thread
         if _retirer is None:
@@ -388,7 +467,9 @@ class VideoTile(QWidget):
 
     def shutdown(self, wait: float = 2.0) -> None:
         """Stop the player for good (any thread)."""
+        self._retired = True
         self.item = None
+        self._active = False
         self._started.wait(wait)
         t0 = time.monotonic()
         try:
@@ -430,6 +511,11 @@ class VideoTile(QWidget):
         if abs(zoom - self.zoom) > 1e-3:
             self.zoom = zoom
             self._set("video-zoom", f"{math.log2(zoom):.4f}")
+
+    def set_zoom_now(self, zoom: float) -> None:
+        """Set the zoom even if it is already this (for a reused tile)."""
+        self.zoom = zoom
+        self._set("video-zoom", f"{math.log2(zoom):.4f}")
 
     def set_muted(self, muted: bool) -> None:
         if muted != self._muted:
