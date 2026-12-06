@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AutoDJ transition cancellation checks</title>
+</head>
+<body>
+  <h1>AutoDJ transition cancellation checks</h1>
+  <p>The same six scenarios as <code>tests/transition-cancel.test.js</code> run
+     here with injected fakes (no audio hardware needed). Output appears below
+     and in the DevTools console. Serve the repo root over HTTP, e.g.
+     <code>python3 -m http.server 5173</code>, then open
+     <code>/tests/transition-cancel.html</code>.</p>
+  <pre id="results" style="font:12px monospace;white-space:pre-wrap"></pre>
+
+  <script type="module">
+    import { createScenarios } from "./transition-scenarios.js";
+
+    const out = document.getElementById("results");
+    const lines = [];
+    const log = (msg) => {
+      lines.push(String(msg));
+      out.textContent = lines.join("\n");
+      console.log(msg);
+    };
+
+    // Minimal assert shim with the surface the scenarios rely on.
+    const assert = {
+      equal(actual, expected, message) {
+        if (!Object.is(actual, expected)) {
+          throw new Error(
+            `${message ?? "equal"}: got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`
+          );
+        }
+      },
+      deepEqual(actual, expected, message) {
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+          throw new Error(
+            `${message ?? "deepEqual"}: got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`
+          );
+        }
+      },
+      ok(value, message) {
+        if (!value) throw new Error(message ?? "expected truthy value");
+      }
+    };
+
+    const tests = createScenarios(assert);
+    let passed = 0;
+    for (const [name, fn] of tests) {
+      try {
+        await fn();
+        passed += 1;
+        log(`  ok - ${name}`);
+      } catch (error) {
+        log(`FAIL - ${name}\n${error?.stack ?? error}`);
+      }
+    }
+    log(`\n${passed}/${tests.length} transition cancellation tests passed`);
+  </script>
+</body>
+</html>
