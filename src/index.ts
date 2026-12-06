@@ -149,6 +149,24 @@ export function createSeslen<TName extends string = string>(
     master.gain.value = effectiveMuted() ? 0 : volume
   }
 
+  /**
+   * Gain a `render()` export should apply so the WAV matches what the live
+   * graph would output right now: master volume/mute, multiplied by the
+   * bus's effective gain (volume/mute/duck) when `busName` is given. Pure
+   * read — never creates or touches live nodes.
+   */
+  function renderGainSnapshot(busName: string | undefined): number {
+    const masterGain = effectiveMuted() ? 0 : volume
+    if (!busName) return masterGain
+    const live = buses?.effectiveGain(busName)
+    if (live !== undefined) return masterGain * live
+    // Context not booted yet (or unknown bus): fall back to the declared
+    // initial bus config, matching what ensure() would create lazily.
+    const init = opts.buses?.[busName]
+    const busGain = init?.muted ? 0 : clamp01(init?.volume ?? 1)
+    return masterGain * busGain
+  }
+
   function persistNow(): void {
     persist.save({ volume, muted: mutedFlag })
   }
@@ -453,6 +471,13 @@ export function createSeslen<TName extends string = string>(
     async render(name, renderOpts) {
       const source = registry.resolve(name)
       if (source === undefined) throw new SeslenError(`seslen: unknown sound "${name}"`)
+      // Snapshot the audible state — master volume/mute, plus the target
+      // bus's volume/mute/duck when `opts.bus` is set — before any async
+      // work. Mid-render changes to the live mixer can't leak into the
+      // export, and the live graph is never touched: rendering happens
+      // entirely inside a fresh OfflineAudioContext.
+      const audible = renderGainSnapshot(renderOpts?.bus)
+      const merged = { ...renderOpts, gain: (renderOpts?.gain ?? 1) * audible }
       return renderToWav(
         source,
         async (url, off) => {
@@ -460,7 +485,7 @@ export function createSeslen<TName extends string = string>(
           const bytes = await res.arrayBuffer()
           return off.decodeAudioData(bytes)
         },
-        renderOpts,
+        merged,
       )
     },
 

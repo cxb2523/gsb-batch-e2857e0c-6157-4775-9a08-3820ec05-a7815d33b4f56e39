@@ -218,8 +218,16 @@ export interface SeslenInstance<TName extends string = string> {
   /* ------------------------------------------------------------ render */
 
   /** Render a registered sound to a WAV `Blob` via `OfflineAudioContext`.
-   *  Useful for previews, exports and tests. */
-  render(name: TName, opts?: PlayOptions & { durationSeconds?: number }): Promise<unknown>
+   *  Useful for previews, exports and tests.
+   *
+   *  The export reflects the current audible state: the master volume/mute
+   *  is applied, and when `opts.bus` names a bus, that bus's current
+   *  volume/mute — or its duck target while a duck hold is in flight — is
+   *  applied on top. Rendering never touches the live graph. */
+  render(
+    name: TName,
+    opts?: PlayOptions & { durationSeconds?: number; sampleRate?: number; channels?: number },
+  ): Promise<unknown>
 
   /* ----------------------------------------------------------- analysis */
 
