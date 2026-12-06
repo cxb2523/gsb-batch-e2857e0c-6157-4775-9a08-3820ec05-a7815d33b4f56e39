@@ -56,6 +56,7 @@ const Moog = ({ resonance = 4, cutoff = 0.1 }: Props) => {
   const { audioCtx, addAudioNode, removeAudioNode } = useAudioStore();
 
   const createNode = useCallback(async () => {
+    // Create with the defaults; the effects below keep values in sync.
     nodeRef.current = await createMoogNode(audioCtx, 4, 0.1);
 
     addAudioNode("moog", nodeRef.current.node);
@@ -111,28 +112,27 @@ export const items = [
 
 ### Resonance
 
+The `setResonance` / `setCutoff` helpers post a message to the worklet, which
+writes the value straight into the WASM filter. Changes take effect on the next
+audio block and keep the filter's internal state, so you can sweep them while
+audio is playing.
+
 ```tsx
 const moog = await createMoogNode(context);
-const moogNode = moog.node;
 
-const setResonance = (resonance: number) => {
-  moogNode.port.postMessage({ type: "set-resonance", data: resonance });
-};
-
-// Set the bits inside worklet anytime you need
-setResonance(1);
+// Adjust anytime; the filter updates in place without resetting its state
+moog.setResonance(1);
 ```
 
 ### Cutoff
 
 ```tsx
 const moog = await createMoogNode(context);
-const moogNode = moog.node;
 
-const setCutoff = (cutoff: number) => {
-  moogNode.port.postMessage({ type: "set-cutoff", data: cutoff });
-};
-
-// Set the bits inside worklet anytime you need
-setCutoff(1);
+// 0 to 1. Both values are clamped to the same legal range the filter uses.
+moog.setCutoff(0.5);
 ```
+
+If a setter is called before the worklet's WASM module has finished
+initialising, the value is cached and applied as soon as the module exists, so
+no early updates are dropped.
