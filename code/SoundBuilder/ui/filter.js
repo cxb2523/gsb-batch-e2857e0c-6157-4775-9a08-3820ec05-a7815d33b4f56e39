@@ -95,16 +95,51 @@ class Filter {
     set data(dataset) {
         if (!dataset) return;
         const goodElement = element => element != undefined && element != null;
+        // The getter produces a dense array in FilterType order (each row carries
+        // its index). The setter must accept that round-tripped shape as well as
+        // locally constructed JSON which may be sparse, reordered, or keyed by
+        // index: resolve each table row by its declared index/type first and only
+        // fall back to the positional convention when the positions agree.
+        const entries = Array.isArray(dataset) ?
+            dataset.map((item, key) => [key, item]) :
+            Object.entries(dataset);
+        const byIndex = new Map();
+        const byType = new Map();
+        for (const [key, item] of entries) {
+            if (!item || typeof item !== "object") continue;
+            const keyIndex = Number.isInteger(Number(key)) ? Number(key) : undefined;
+            const declaredIndex = item.index != undefined && item.index != null ? Number(item.index) : keyIndex;
+            if (Number.isInteger(declaredIndex))
+                byIndex.set(declaredIndex, item);
+            if (item.type)
+                byType.set(String(item.type), item);
+        } //loop
+        const resolveFilterData = member => {
+            if (byIndex.has(member.index))
+                return byIndex.get(member.index);
+            if (Array.isArray(dataset)) {
+                const positional = dataset[member.index];
+                if (positional && typeof positional === "object" &&
+                    (positional.index == undefined || Number(positional.index) === member.index))
+                    return positional;
+            } //if array
+            if (byType.has(member.name))
+                return byType.get(member.name);
+            return undefined;
+        }; //resolveFilterData
         soundDefinitionSet.FilterType.forEach(member => {
-            const filterData = dataset[member.index];
+            const filterData = resolveFilterData(member);
             if (!filterData) return;
             if (goodElement(member.ui.presence) && goodElement(filterData.present))
-                member.ui.presence.checked = filterData.present;
-            if (goodElement(member.ui.frequency) && goodElement(filterData.frequency))
+                member.ui.presence.checked = !!filterData.present;
+            if (goodElement(member.ui.frequency) && goodElement(filterData.frequency) &&
+                Number.isFinite(Number(filterData.frequency)))
                 member.ui.frequency.value = filterData.frequency;
-            if (goodElement(member.ui.Q) && goodElement(filterData.Q))
-                member.ui.Q.value = Math.log10(filterData.Q);
-            if (goodElement(member.ui.gain) && goodElement(filterData.gain))
+            if (goodElement(member.ui.Q) && goodElement(filterData.Q) &&
+                Number.isFinite(Number(filterData.Q)) && Number(filterData.Q) > 0)
+                member.ui.Q.value = Math.log10(Number(filterData.Q));
+            if (goodElement(member.ui.gain) && goodElement(filterData.gain) &&
+                Number.isFinite(Number(filterData.gain)))
                 member.ui.gain.value = filterData.gain;
         }); //soundDefinitionSet.FilterType.forEach
     } //set data
